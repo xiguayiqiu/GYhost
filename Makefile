@@ -6,13 +6,15 @@
 #   make cpu           强制纯 CPU，二进制不依赖 CUDA
 #   make cuda-lib      只编译 internal/cuda 的静态库 libgyhost_cuda.a
 #   make ARCH=sm_86    指定 CUDA 目标架构（交叉编译时用）
-#   make all           构建全部平台（windows/linux/android × amd64/arm64，纯 CPU）
-#                       + 本机平台的 GPU 版本（linux-amd64-gpu / linux-arm64-gpu，
-#                         有 nvcc 才编，否则跳过）
+#   make all           构建全部平台（windows/linux/macos/android × amd64/arm64，
+#                      纯 CPU）+ 本机平台的 GPU 版本（linux-amd64-gpu /
+#                      linux-arm64-gpu，有 nvcc 才编，否则跳过）
 #   make windows-amd64 构建 Windows amd64（纯 CPU，产物在 dist/）
 #   make windows-arm64 构建 Windows arm64
 #   make linux-amd64   构建 Linux amd64
 #   make linux-arm64   构建 Linux arm64
+#   make macos-amd64   构建 macOS Intel（纯 CPU，产物 dist/gyhost-macos-amd64）
+#   make macos-arm64   构建 macOS Apple 芯片/M 系列（纯 CPU，产物 dist/gyhost-macos-arm64）
 #   make linux-amd64-gpu   构建 Linux amd64 GPU 版（仅本机 linux/amd64 + nvcc）
 #   make linux-arm64-gpu   构建 Linux arm64 GPU 版（仅本机 linux/arm64 + nvcc）
 #   make android-arm64 构建 Android/Termux arm64
@@ -38,6 +40,7 @@ HOST_ARCH := $(shell go env GOARCH)
 
 .PHONY: all build gpu cpu cuda-lib test test-gpu vet fmt clean help \
 	windows-amd64 windows-arm64 linux-amd64 linux-arm64 \
+	macos-amd64 macos-arm64 \
 	linux-amd64-gpu linux-arm64-gpu android-arm64 android-amd64
 
 # 交叉平台目标: 标签:GOOS:GOARCH（全部纯 CPU 静态构建，可任意交叉编译）
@@ -45,15 +48,19 @@ PLATFORM_TARGETS = windows-amd64:windows:amd64 \
                    windows-arm64:windows:arm64 \
                    linux-amd64:linux:amd64 \
                    linux-arm64:linux:arm64 \
+                   macos-amd64:darwin:amd64 \
+                   macos-arm64:darwin:arm64 \
                    android-arm64:android:arm64 \
                    android-amd64:android:amd64
 
-## all: 构建全部平台（windows/linux/android × amd64/arm64，纯 CPU）
+## all: 构建全部平台（windows/linux/macos/android × amd64/arm64，纯 CPU）
 ##      外加本机平台的 GPU 版本（linux-amd64-gpu / linux-arm64-gpu，
 ##      本机有 nvcc 才编，无 GPU 或平台不匹配时自动跳过）。
 ##
 ## CUDA 静态库与工具链绑定平台，无法交叉编译，故 GPU 目标仅在本机平台构建；
 ## 其余平台的 GPU 版本需在对应平台运行本 Makefile（见 make help）。
+## 注意：macOS 没有 GPU（CUDA）版本——NVIDIA 已停止 macOS 的驱动与 CUDA 支持，
+## Apple 芯片使用 Metal，故 macOS 只有 Intel/M 系列的纯 CPU 版本。
 all: $(foreach t,$(PLATFORM_TARGETS),$(word 1,$(subst :, ,$(t)))) \
 	linux-amd64-gpu linux-arm64-gpu
 	@echo "[*] 全部平台构建完成，产物见 $(DIST)/"
@@ -82,6 +89,14 @@ linux-amd64:
 ## linux-arm64: 构建 Linux arm64（纯 CPU，产物 dist/gyhost-linux-arm64）
 linux-arm64:
 	$(call gox,linux,arm64,linux-arm64)
+
+## macos-amd64: 构建 macOS Intel（纯 CPU，产物 dist/gyhost-macos-amd64）
+macos-amd64:
+	$(call gox,darwin,amd64,macos-amd64)
+
+## macos-arm64: 构建 macOS Apple 芯片/M 系列（纯 CPU，产物 dist/gyhost-macos-arm64）
+macos-arm64:
+	$(call gox,darwin,arm64,macos-arm64)
 
 # 通用 GPU 交叉构建: $(call goxgpu,GOOS,GOARCH,标签)
 #
