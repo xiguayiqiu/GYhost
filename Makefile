@@ -7,10 +7,14 @@
 #   make cuda-lib      只编译 internal/cuda 的静态库 libgyhost_cuda.a
 #   make ARCH=sm_86    指定 CUDA 目标架构（交叉编译时用）
 #   make all           构建全部平台（windows/linux/android × amd64/arm64，纯 CPU）
+#                       + 本机平台的 GPU 版本（linux-amd64-gpu / linux-arm64-gpu，
+#                         有 nvcc 才编，否则跳过）
 #   make windows-amd64 构建 Windows amd64（纯 CPU，产物在 dist/）
 #   make windows-arm64 构建 Windows arm64
 #   make linux-amd64   构建 Linux amd64
 #   make linux-arm64   构建 Linux arm64
+#   make linux-amd64-gpu   构建 Linux amd64 GPU 版（仅本机 linux/amd64 + nvcc）
+#   make linux-arm64-gpu   构建 Linux arm64 GPU 版（仅本机 linux/arm64 + nvcc）
 #   make android-arm64 构建 Android/Termux arm64
 #   make android-amd64 构建 Android/Termux amd64（需设置 CC 指向 NDK clang，否则跳过）
 #   make test          单元测试（默认构建）
@@ -28,8 +32,13 @@ BIN      := gyhost
 CUDA_DIR := internal/cuda
 DIST     := dist
 
+# 本机平台（用于 GPU 目标判定：CUDA 库与工具链绑定平台，只能本机构建）。
+HOST_OS   := $(shell go env GOOS)
+HOST_ARCH := $(shell go env GOARCH)
+
 .PHONY: all build gpu cpu cuda-lib test test-gpu vet fmt clean help \
-	windows-amd64 windows-arm64 linux-amd64 linux-arm64 android-arm64 android-amd64
+	windows-amd64 windows-arm64 linux-amd64 linux-arm64 \
+	linux-amd64-gpu linux-arm64-gpu android-arm64 android-amd64
 
 # 交叉平台目标: 标签:GOOS:GOARCH（全部纯 CPU 静态构建，可任意交叉编译）
 PLATFORM_TARGETS = windows-amd64:windows:amd64 \
@@ -40,10 +49,13 @@ PLATFORM_TARGETS = windows-amd64:windows:amd64 \
                    android-amd64:android:amd64
 
 ## all: 构建全部平台（windows/linux/android × amd64/arm64，纯 CPU）
+##      外加本机平台的 GPU 版本（linux-amd64-gpu / linux-arm64-gpu，
+##      本机有 nvcc 才编，无 GPU 或平台不匹配时自动跳过）。
 ##
-## CUDA 静态库与工具链绑定平台，无法交叉编译，故全部平台目标均为无 GPU
-## 版本；本机带 GPU 版本用 `make build` / `make gpu` 单独构建。
-all: $(foreach t,$(PLATFORM_TARGETS),$(word 1,$(subst :, ,$(t))))
+## CUDA 静态库与工具链绑定平台，无法交叉编译，故 GPU 目标仅在本机平台构建；
+## 其余平台的 GPU 版本需在对应平台运行本 Makefile（见 make help）。
+all: $(foreach t,$(PLATFORM_TARGETS),$(word 1,$(subst :, ,$(t)))) \
+	linux-amd64-gpu linux-arm64-gpu
 	@echo "[*] 全部平台构建完成，产物见 $(DIST)/"
 	@cd $(DIST) && ls -lh
 
@@ -70,6 +82,42 @@ linux-amd64:
 ## linux-arm64: 构建 Linux arm64（纯 CPU，产物 dist/gyhost-linux-arm64）
 linux-arm64:
 	$(call gox,linux,arm64,linux-arm64)
+
+# 通用 GPU 交叉构建: $(call goxgpu,GOOS,GOARCH,标签)
+#
+# CUDA 静态库与工具链绑定平台：仅当目标与本机一致且装有 nvcc 时才构建，
+# 否则跳过（不中断 make all）。与 build 相同地处理 libgyhost_cuda.a 缓存
+# 问题（库比产物新时用 go build -a 强制重建链接）。
+define goxgpu
+	@echo "[*] 构建 $(3)-gpu（GOOS=$(1) GOARCH=$(2)，CUDA）"
+	@mkdir -p $(DIST)
+	@if [ "$(HOST_OS)" = "$(1)" ] && [ "$(HOST_ARCH)" = "$(2)" ]; then \
+		if command -v nvcc >/dev/null 2>&1; then \
+			$(MAKE) -C $(CUDA_DIR) && { \
+				if [ "$(CUDA_DIR)/libgyhost_cuda.a" -nt "$(DIST)/gyhost-$(3)-gpu" ]; then \
+					echo "[*] CUDA 库已更新，强制重建链接（go build -a）"; \
+					env GOOS=$(1) GOARCH=$(2) CGO_ENABLED=1 go build -a -tags cuda -trimpath -o $(DIST)/gyhost-$(3)-gpu . ; \
+				else \
+					env GOOS=$(1) GOARCH=$(2) CGO_ENABLED=1 go build -tags cuda -trimpath -o $(DIST)/gyhost-$(3)-gpu . ; \
+				fi \
+			}; \
+		else \
+			echo "[!] 跳过 $(3)-gpu：未找到 nvcc（安装 CUDA Toolkit 后 make all 即可启用）"; \
+		fi \
+	else \
+		echo "[!] 跳过 $(3)-gpu：CUDA 库与工具链绑定平台，需在 $(1)/$(2) 上运行本 Makefile"; \
+	fi
+endef
+
+## linux-amd64-gpu: 构建 Linux amd64 GPU 版（仅本机 linux/amd64 且装有 nvcc；
+##                   产物 dist/gyhost-linux-amd64-gpu）
+linux-amd64-gpu:
+	$(call goxgpu,linux,amd64,linux-amd64)
+
+## linux-arm64-gpu: 构建 Linux arm64 GPU 版（仅本机 linux/arm64 且装有 nvcc；
+##                   产物 dist/gyhost-linux-arm64-gpu）
+linux-arm64-gpu:
+	$(call goxgpu,linux,arm64,linux-arm64)
 
 ## android-arm64: 构建 Android/Termux arm64（纯 CPU，产物 dist/gyhost-android-arm64）
 android-arm64:

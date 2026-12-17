@@ -21,8 +21,10 @@ NVCCFLAGS ?= -O2 -Xcompiler -fPIC -lineinfo
 
 # 用户未显式指定 ARCH 时先探测本机架构；探测不到时回退 native（nvcc 默认，
 # 即上述 sm_75 静默降级路径，此时请显式指定 ARCH=sm_XX）。
-DETECTED ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | sed 's/[^0-9]//g' | sed 's/^/sm_/')
-ARCH ?= $(if $(DETECTED),$(DETECTED),native)
+# 注意：nvidia-smi 输出为空行时不能直接 sed 加前缀（会得到 "sm_" 空架构），
+# 因此只提取数字，探测失败为空 → native。
+DETECTED ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | sed 's/[^0-9]//g')
+ARCH ?= $(if $(DETECTED),sm_$(DETECTED),native)
 NVCCFLAGS += -arch=$(ARCH)
 NVCCFLAGS += $(EXTRA_NVCCFLAGS)
 
