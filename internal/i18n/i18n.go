@@ -620,6 +620,159 @@ var messages = map[Lang]map[string]string{
 		"hashac.report.hint":       "[!] 可尝试更大的字典或针对性的规则后再跑一次",
 		"hashac.report.all_done":   "[+] 全部目标已破解",
 
+		// ==================== winhash 模块 ====================
+		"winhash.group":           "哈希计算",
+		"winhash.summary":         "计算 Windows 密码哈希（LM/NT/NTLMv2/DCC/DCC2/NetNTLMv2）",
+		"winhash.flag.pass":       "要计算的密码，可重复指定（密码原样保留，不做逗号拆分）",
+		"winhash.flag.input":      "密码列表文件路径，每行一个密码（可与 -p 同时使用）",
+		"winhash.flag.user":       "用户名（DCC/DCC2/NTLMv2/NetNTLMv2 需要）",
+		"winhash.flag.domain":     "域名或机器名（NTLMv2/NetNTLMv2 需要）",
+		"winhash.flag.challenge":  "服务器挑战值（十六进制，NetNTLMv2 需要）",
+		"winhash.flag.blob":       "客户端 Blob（十六进制，NetNTLMv2 需要）",
+		"winhash.flag.iterations": "DCC2 迭代次数（默认 10240）",
+		"winhash.flag.types":      "计算哪些哈希：lm/nt/ntlmv2/dcc/dcc2/netntlmv2（逗号分隔或重复指定；默认 lm,nt）",
+		"winhash.flag.out":        "结果输出文件（默认输出到 stdout）",
+		"winhash.flag.quiet":      "静默模式，不在 stderr 显示提示",
+		"winhash.usage": `gyhost winhash - 计算 Windows 密码哈希
+
+子命令:
+  gppass <base64密文>         解密 Group Policy 密码
+  vnc <十六进制密文>          解密 VNC 密码
+  ofscan <加密串|文件>        解密 OfficeScan 配置密码
+  sam -i [SAM] -s [SYSTEM]   从 SAM+SYSTEM 提取账户 NT/LM 哈希与 bootkey
+  lsa -i [lsass.dmp|镜像]    从 LSASS 转储（minidump/raw）提取凭证
+  lsa -l                     直接读取运行中的 LSASS（Windows，需管理员）
+  均可加 -w [字典] 破解 NT 哈希为明文；详情见 gyhost winhash <子命令> -h
+
+用法:
+  gyhost winhash (-p [密码] | -i [密码列表]) [选项...]
+
+选项:
+  -p, -pass        要计算的密码（可重复指定）
+  -i, -input       密码列表文件，每行一个（可与 -p 同时使用）
+  -u, -user        用户名（DCC/DCC2/NTLMv2/NetNTLMv2 需要）
+  -d, -domain      域名或机器名（NTLMv2/NetNTLMv2 需要）
+  -c, -challenge   服务器挑战值，十六进制（NetNTLMv2 需要）
+  -b, -blob        客户端 Blob，十六进制（NetNTLMv2 需要）
+  -e, -iterations  DCC2 迭代次数（默认 10240）
+  -t, -types       哈希类型：lm/nt/ntlmv2/dcc/dcc2/netntlmv2（默认 lm,nt）
+  -o, -out         结果写入文件（默认 stdout）
+  -q, -quiet       静默模式
+
+示例:
+  gyhost winhash -p password                     # LM+NT（默认）
+  gyhost winhash -p password -t nt
+  gyhost winhash -p password -u alice -t dcc2    # m$cache 2
+  gyhost winhash -i passlist.txt -t nt -o nt.txt
+  gyhost winhash sam -i SAM.save -s SYSTEM.save
+  gyhost winhash lsa -i lsass.dmp
+  gyhost help winhash`,
+
+		// ---- winhash 错误 ----
+		"winhash.err.missing_args":      "缺少必填参数: -p [密码] 或 -i [密码列表]",
+		"winhash.err.iterations":        "-e 迭代次数必须 >= 1（当前 %d）",
+		"winhash.err.types":             "未知的哈希类型: %s（可用: lm/nt/ntlmv2/dcc/dcc2/netntlmv2）",
+		"winhash.err.need_user":         "哈希类型 %s 需要指定用户名: -u [用户名]",
+		"winhash.err.need_user_domain":  "哈希类型 %s 需要指定用户名与域名: -u [用户名] -d [域名]",
+		"winhash.err.need_challenge":    "哈希类型 %s 需要指定挑战值与 Blob: -c [挑战值] -b [Blob]",
+		"winhash.err.bad_hex":           "不是合法的十六进制",
+		"winhash.err.not_ascii":         "LM 哈希只支持 ASCII 字符",
+		"winhash.err.open_input":        "打开密码列表文件失败: %v",
+		"winhash.err.read_input":        "读取密码列表文件失败: %v",
+		"winhash.err.empty_file":        "密码列表文件 %s 中没有任何密码",
+		"winhash.err.create_out":        "创建结果文件失败: %v",
+		"winhash.err.write_out":         "写入结果文件失败: %v",
+		"winhash.err.op_missing":        "操作 %s 需要提供一个加密串/文件路径参数",
+		"winhash.err.op_unknown":        "未知的解密操作: %s（可用: gppass/vnc/ofscan）",
+		"winhash.err.op_badbase64":      "不是合法的 base64",
+		"winhash.err.op_baddata":        "密文数据非法",
+		"winhash.err.op_unsupported":    "暂不支持解密该加密格式",
+		"winhash.err.op_unknown_prefix": "无法识别的加密前缀: %s",
+		"winhash.err.op_read":           "读取文件失败: %v",
+		"winhash.err.op_failed":         "解密失败（%s）: %v",
+
+		// ---- winhash 取证提取 ----
+		"winhash.flag.fs_input":         "取证文件路径（sam: SAM hive；lsa: lsass 内存转储）",
+		"winhash.flag.fs_system":        "SYSTEM hive 路径（sam 模式必填，提供 bootkey）",
+		"winhash.err.fs_input":          "操作 %s 需要指定取证文件: -i [文件]",
+		"winhash.err.fs_system_missing": "sam 模式需要同时指定 SYSTEM hive: -s [SYSTEM hive]",
+		"winhash.err.fs_read":           "读取文件失败: %s",
+		"winhash.err.mdmp":              "解析内存转储失败",
+		"winhash.err.raw_parse":         "非 minidump 文件，按物理内存镜像解析失败: %v",
+		"winhash.err.lsa_sig":           "未找到 LSA 加密密钥签名（不支持的 lsasrv.dll 版本）",
+		"winhash.err.lsa_iv":            "读取 LSA IV 失败",
+		"winhash.err.lsa_key":           "读取 LSA 密钥失败",
+		"winhash.err.msv_sig":           "未找到 MSV 登录会话签名（不支持的 lsasrv.dll 版本）",
+		"winhash.err.msv_list":          "读取 MSV 登录会话链表失败",
+		"winhash.err.sys_open":          "打开 SYSTEM hive 失败",
+		"winhash.err.sys_current":       "读取 Select\\Current 失败",
+		"winhash.err.sys_lsa":           "读取 LSA 键失败",
+		"winhash.err.sys_bootkey":       "bootkey 解析失败",
+		"winhash.err.sys_data":          "SYSTEM 数据非法",
+		"winhash.err.sam_open":          "打开 SAM hive 失败",
+		"winhash.err.sam_f":             "读取 SAM Domains\\Account\\F 失败",
+		"winhash.err.sam_users":         "读取 SAM 账户列表失败",
+		"winhash.err.sam_checksum":      "HBootkey 校验失败",
+		"winhash.err.sam_data":          "SAM 数据非法",
+
+		// ---- winhash 取证报告 ----
+		"winhash.fs.sam.title":    "============== SAM hive secrets ==============",
+		"winhash.fs.sam.machine":  "机器名: %s",
+		"winhash.fs.sam.ccs":      "CurrentControlSet: %s",
+		"winhash.fs.sam.bootkey":  "Boot Key: %s",
+		"winhash.fs.sam.hbootkey": "HBoot Key: %s",
+		"winhash.fs.sam.sid":      "Machine SID: %s",
+		"winhash.fs.sam.user":     "%s:%d:%s:%s:::",
+
+		"winhash.fs.lsa.title":       "== LSASS secrets ==",
+		"winhash.fs.lsa.info":        "架构 %s · 构建 %d",
+		"winhash.fs.lsa.session":     "Session %d",
+		"winhash.fs.lsa.authid":      "Authentication ID",
+		"winhash.fs.lsa.sessionid":   "Session ID",
+		"winhash.fs.lsa.username":    "Username",
+		"winhash.fs.lsa.domain":      "Domain",
+		"winhash.fs.lsa.logonserver": "Logon Server",
+		"winhash.fs.lsa.sid":         "SID",
+		"winhash.fs.lsa.orphaned":    "Orphaned credentials",
+		"winhash.fs.lsa.user":        "Username",
+		"winhash.fs.lsa.domain2":     "Domain",
+		"winhash.fs.lsa.password":    "Password",
+		"winhash.fs.lsa.empty":       "(empty)",
+		"winhash.fs.lsa.logontime":   "Logon Time",
+		"winhash.flag.wordlist":      "密码字典文件（提供后尝试破解提取出的 NT 哈希）",
+		"winhash.flag.live":          "直接读取运行中的 LSASS 进程（仅 Windows；需管理员权限）",
+		"winhash.flag.gpu":           "用 CUDA GPU 加速破解 NT 哈希（不可用时自动回退 CPU）",
+		"winhash.err.live_platform":  "live 模式仅支持 Windows 系统",
+		"winhash.err.live_open":      "打开 LSASS 进程失败",
+		"winhash.err.live_lsass":     "未找到 lsass.exe 进程",
+		"winhash.err.live_sam":       "live 模式只适用于 lsa 子命令",
+		"winhash.err.wordlist":       "打开密码字典失败: %v",
+		"winhash.fs.crack.title":     "Cracked passwords",
+		"winhash.fs.crack.line":      "%s:%d:%s (NT %s)",
+		"winhash.fs.crack.line2":     "%s:%s (NT %s)",
+		"winhash.info.cracked":       "[✓] 破解完成：破解 %d/%d | 字典 %s | 校验 %s | 平均 %s次/秒 | 耗时 %s",
+		"winhash.info.crack_none":    "[*] 破解完成：未命中（%d 个目标）| 字典 %s | 校验 %s | 平均 %s次/秒 | 耗时 %s",
+		"winhash.gpu.enabled":        "[✓] GPU 加速已启用: %s（%d MB 显存）",
+		"winhash.gpu.warmup":         "[*] 正在唤醒 GPU 并提升核心频率（约 %s）…",
+		"winhash.gpu.needs_root":     "[!] 启用 GPU 需要 root 权限（Windows 上为管理员），已回退 CPU 破解；请用 sudo 或以管理员身份重新运行",
+		"winhash.gpu.not_compiled":   "[!] 当前程序未启用 CUDA 编译，已回退 CPU 破解（用 make 重新构建即可启用 GPU）",
+		"winhash.gpu.no_device":      "[!] 未检测到可用的 CUDA 设备，已回退 CPU 破解",
+		"winhash.gpu.runtime_error":  "[!] GPU 校验出错，已回退 CPU 破解: %s",
+		"winhash.gpu.warmup_timeout": "[!] GPU 预热超时（疑似驱动或内核问题），已回退 CPU 破解",
+		"winhash.gpu.timeout":        "[!] GPU 校验超时（疑似驱动或内核问题），已回退 CPU 破解",
+		"winhash.progress.head":      "[~] 破解 %s | 字典 %s | 校验 %s |",
+		"winhash.progress.cracked":   "%d/%d 已破",
+		"winhash.progress.tail":      "%s | %s",
+		"winhash.progress.rate":      "%s次/秒",
+
+		// ---- winhash 提示与结果 ----
+		"winhash.info.total":     "[*] 共计算 %d 个哈希",
+		"winhash.info.dec_total": "[*] 已处理 %d 条记录",
+		"winhash.info.dec_saved": "[*] 已写入 %d 条记录到 %s",
+		"winhash.info.saved":     "[*] %d 个哈希已写入 %s",
+		"winhash.warn.type":      "[-] %s（%s）计算失败: %s",
+		"winhash.line.format":    "%s %s   %s = %s",
+
 		// ==================== net 模块 ====================
 		"net.group":   "网络分析",
 		"net.summary": "离线分析 pcap/cap",
@@ -1937,6 +2090,159 @@ Examples:
 		"hashac.report.pending":    "[!] not cracked (%s): %s",
 		"hashac.report.hint":       "[!] try a larger wordlist or targeted rules and run again",
 		"hashac.report.all_done":   "[+] all targets cracked",
+
+		// ==================== winhash module ====================
+		"winhash.group":           "Hash Computing",
+		"winhash.summary":         "Compute Windows password hashes (LM/NT/NTLMv2/DCC/DCC2/NetNTLMv2)",
+		"winhash.flag.pass":       "password to hash, repeatable (kept verbatim, no comma splitting)",
+		"winhash.flag.input":      "password list file, one password per line (can be combined with -p)",
+		"winhash.flag.user":       "username (required for DCC/DCC2/NTLMv2/NetNTLMv2)",
+		"winhash.flag.domain":     "domain or host name (required for NTLMv2/NetNTLMv2)",
+		"winhash.flag.challenge":  "server challenge in hex (required for NetNTLMv2)",
+		"winhash.flag.blob":       "client blob in hex (required for NetNTLMv2)",
+		"winhash.flag.iterations": "DCC2 iteration count (default 10240)",
+		"winhash.flag.types":      "hashes to compute: lm/nt/ntlmv2/dcc/dcc2/netntlmv2 (comma separated or repeated; default lm,nt)",
+		"winhash.flag.out":        "write the results to this file (default: stdout)",
+		"winhash.flag.quiet":      "quiet mode, hide notices on stderr",
+		"winhash.usage": `gyhost winhash - Compute Windows password hashes
+
+Subcommands:
+  gppass <base64 ciphertext>   decrypt a Group Policy password
+  vnc <hex ciphertext>         decrypt a VNC password
+  ofscan <value|file>          decrypt OfficeScan config passwords
+  sam -i [SAM] -s [SYSTEM]     extract account NT/LM hashes and bootkey from SAM+SYSTEM
+  lsa -i [lsass.dmp|mem.raw]   extract credentials from an LSASS dump (minidump/raw)
+  lsa -l                       read the running LSASS process (Windows only, needs admin)
+  any can add -w [wordlist] to crack NT hashes to plaintext; see gyhost winhash <subcommand> -h
+
+Usage:
+  gyhost winhash (-p [password] | -i [password list]) [options...]
+
+Options:
+  -p, -pass        password to hash (repeatable)
+  -i, -input       password list file, one per line (combine with -p)
+  -u, -user        username (required for DCC/DCC2/NTLMv2/NetNTLMv2)
+  -d, -domain      domain or host name (required for NTLMv2/NetNTLMv2)
+  -c, -challenge   server challenge in hex (required for NetNTLMv2)
+  -b, -blob        client blob in hex (required for NetNTLMv2)
+  -e, -iterations  DCC2 iteration count (default 10240)
+  -t, -types       hash types: lm/nt/ntlmv2/dcc/dcc2/netntlmv2 (default lm,nt)
+  -o, -out         write results to a file (default stdout)
+  -q, -quiet       quiet mode
+
+Examples:
+  gyhost winhash -p password                     # LM+NT (default)
+  gyhost winhash -p password -t nt
+  gyhost winhash -p password -u alice -t dcc2    # m$cache 2
+  gyhost winhash -i passlist.txt -t nt -o nt.txt
+  gyhost winhash sam -i SAM.save -s SYSTEM.save
+  gyhost winhash lsa -i lsass.dmp
+  gyhost help winhash`,
+
+		// ---- winhash errors ----
+		"winhash.err.missing_args":      "missing required options: -p [password] or -i [password list]",
+		"winhash.err.iterations":        "-e iterations must be >= 1 (got %d)",
+		"winhash.err.types":             "unknown hash type: %s (available: lm/nt/ntlmv2/dcc/dcc2/netntlmv2)",
+		"winhash.err.need_user":         "hash type %s requires a username: -u [username]",
+		"winhash.err.need_user_domain":  "hash type %s requires a username and a domain: -u [username] -d [domain]",
+		"winhash.err.need_challenge":    "hash type %s requires a challenge and a blob: -c [challenge] -b [blob]",
+		"winhash.err.bad_hex":           "not valid hexadecimal",
+		"winhash.err.not_ascii":         "the LM hash only supports ASCII characters",
+		"winhash.err.open_input":        "failed to open the password list file: %v",
+		"winhash.err.read_input":        "failed to read the password list file: %v",
+		"winhash.err.empty_file":        "no passwords found in %s",
+		"winhash.err.create_out":        "failed to create the result file: %v",
+		"winhash.err.write_out":         "failed to write the result file: %v",
+		"winhash.err.op_missing":        "operation %s needs an encrypted value or file path",
+		"winhash.err.op_unknown":        "unknown decrypt operation: %s (available: gppass/vnc/ofscan)",
+		"winhash.err.op_badbase64":      "not valid base64",
+		"winhash.err.op_baddata":        "invalid cipher data",
+		"winhash.err.op_unsupported":    "decrypting this format is not supported",
+		"winhash.err.op_unknown_prefix": "unrecognized encryption prefix: %s",
+		"winhash.err.op_read":           "failed to read the file: %v",
+		"winhash.err.op_failed":         "failed to decrypt (%s): %v",
+
+		// ---- winhash forensics ----
+		"winhash.flag.fs_input":         "forensic file path (sam: SAM hive; lsa: lsass memory dump)",
+		"winhash.flag.fs_system":        "SYSTEM hive path (required for sam, provides the bootkey)",
+		"winhash.err.fs_input":          "operation %s needs a forensic file: -i [file]",
+		"winhash.err.fs_system_missing": "sam mode also needs the SYSTEM hive: -s [SYSTEM hive]",
+		"winhash.err.fs_read":           "failed to read the file: %s",
+		"winhash.err.mdmp":              "failed to parse the memory dump",
+		"winhash.err.raw_parse":         "not a minidump; failed to parse as a physical memory image: %v",
+		"winhash.err.lsa_sig":           "LSA key signature not found (unsupported lsasrv.dll)",
+		"winhash.err.lsa_iv":            "failed to read the LSA IV",
+		"winhash.err.lsa_key":           "failed to read the LSA key",
+		"winhash.err.msv_sig":           "MSV logon session signature not found (unsupported lsasrv.dll)",
+		"winhash.err.msv_list":          "failed to walk the MSV logon session list",
+		"winhash.err.sys_open":          "failed to open the SYSTEM hive",
+		"winhash.err.sys_current":       "failed to read Select\\Current",
+		"winhash.err.sys_lsa":           "failed to read the LSA key",
+		"winhash.err.sys_bootkey":       "failed to parse the bootkey",
+		"winhash.err.sys_data":          "invalid SYSTEM data",
+		"winhash.err.sam_open":          "failed to open the SAM hive",
+		"winhash.err.sam_f":             "failed to read SAM Domains\\Account\\F",
+		"winhash.err.sam_users":         "failed to enumerate SAM accounts",
+		"winhash.err.sam_checksum":      "HBootkey checksum verification failed",
+		"winhash.err.sam_data":          "invalid SAM data",
+
+		// ---- winhash forensics report ----
+		"winhash.fs.sam.title":    "============== SAM hive secrets ==============",
+		"winhash.fs.sam.machine":  "Machine Name: %s",
+		"winhash.fs.sam.ccs":      "CurrentControlSet: %s",
+		"winhash.fs.sam.bootkey":  "Boot Key: %s",
+		"winhash.fs.sam.hbootkey": "HBoot Key: %s",
+		"winhash.fs.sam.sid":      "Machine SID: %s",
+		"winhash.fs.sam.user":     "%s:%d:%s:%s:::",
+
+		"winhash.fs.lsa.title":       "== LSASS secrets ==",
+		"winhash.fs.lsa.info":        "Architecture %s · Build %d",
+		"winhash.fs.lsa.session":     "Session %d",
+		"winhash.fs.lsa.authid":      "Authentication ID",
+		"winhash.fs.lsa.sessionid":   "Session ID",
+		"winhash.fs.lsa.username":    "Username",
+		"winhash.fs.lsa.domain":      "Domain",
+		"winhash.fs.lsa.logonserver": "Logon Server",
+		"winhash.fs.lsa.sid":         "SID",
+		"winhash.fs.lsa.orphaned":    "Orphaned credentials",
+		"winhash.fs.lsa.user":        "Username",
+		"winhash.fs.lsa.domain2":     "Domain",
+		"winhash.fs.lsa.password":    "Password",
+		"winhash.fs.lsa.empty":       "(empty)",
+		"winhash.fs.lsa.logontime":   "Logon Time",
+		"winhash.flag.wordlist":      "password wordlist (cracks the extracted NT hashes)",
+		"winhash.flag.live":          "read the running LSASS process directly (Windows only; needs admin)",
+		"winhash.flag.gpu":           "crack NT hashes with a CUDA GPU (falls back to CPU when unavailable)",
+		"winhash.err.live_platform":  "live mode is only supported on Windows",
+		"winhash.err.live_open":      "failed to open the LSASS process",
+		"winhash.err.live_lsass":     "lsass.exe process not found",
+		"winhash.err.live_sam":       "live mode only applies to the lsa subcommand",
+		"winhash.err.wordlist":       "failed to open the password wordlist: %v",
+		"winhash.fs.crack.title":     "Cracked passwords",
+		"winhash.fs.crack.line":      "%s:%d:%s (NT %s)",
+		"winhash.fs.crack.line2":     "%s:%s (NT %s)",
+		"winhash.info.cracked":       "[✓] cracking done: %d/%d cracked | wordlist %s | checked %s | avg %s/s | elapsed %s",
+		"winhash.info.crack_none":    "[*] cracking done: no match (%d targets) | wordlist %s | checked %s | avg %s/s | elapsed %s",
+		"winhash.gpu.enabled":        "[✓] GPU acceleration enabled: %s (%d MB)",
+		"winhash.gpu.warmup":         "[*] Waking up the GPU and boosting its clocks (about %s)...",
+		"winhash.gpu.needs_root":     "[!] enabling the GPU requires root (administrator on Windows), falling back to CPU cracking; re-run with sudo or as Administrator",
+		"winhash.gpu.not_compiled":   "[!] this binary was built without CUDA, falling back to CPU cracking (rebuild with make to enable the GPU)",
+		"winhash.gpu.no_device":      "[!] no usable CUDA device found, falling back to CPU cracking",
+		"winhash.gpu.runtime_error":  "[!] GPU verification failed, falling back to CPU cracking: %s",
+		"winhash.gpu.warmup_timeout": "[!] GPU warm-up timed out (possible driver or kernel issue), falling back to CPU cracking",
+		"winhash.gpu.timeout":        "[!] GPU verification timed out (possible driver or kernel issue), falling back to CPU cracking",
+		"winhash.progress.head":      "[~] cracking %s | wordlist %s | checks %s |",
+		"winhash.progress.cracked":   "%d/%d cracked",
+		"winhash.progress.tail":      "%s | %s",
+		"winhash.progress.rate":      "%s/s",
+
+		// ---- winhash notices and results ----
+		"winhash.info.total":     "[*] %d hash(es) computed",
+		"winhash.info.dec_total": "[*] %d record(s) processed",
+		"winhash.info.dec_saved": "[*] %d record(s) written to %s",
+		"winhash.info.saved":     "[*] %d hash(es) written to %s",
+		"winhash.warn.type":      "[-] failed to compute %s for %s: %s",
+		"winhash.line.format":    "%s %s   %s = %s",
 
 		// ==================== net module ====================
 		"net.group":   "Network Analysis",

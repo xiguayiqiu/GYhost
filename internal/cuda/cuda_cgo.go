@@ -64,7 +64,7 @@ func verifyNative(algo int, data []byte, offs, lens []int32, salt string, rounds
 		(*C.char)(unsafe.Pointer(&data[0])), C.int(len(data)),
 		(*C.int)(unsafe.Pointer(&cOffs[0])),
 		(*C.int)(unsafe.Pointer(&cLens[0])),
-		C.int(len(cOffs)),
+		C.int(len(offs)),
 		(*C.char)(cSalt), C.int(len(salt)),
 		C.int(rounds),
 		(*C.char)(cKey),
@@ -280,13 +280,14 @@ func verifyHashBeginNative(algo int, data []byte, offs, lens []int32, salt, extr
 		return -1, ErrParam
 	}
 
-	cOffs := make([]C.int, len(offs))
-	for i, v := range offs {
-		cOffs[i] = C.int(v)
+	// offs/lens 是 Go int32，与 C.int 同宽（32 位有符号），直接复用其
+	// 内存指针，避免逐元素拷贝——1M 候选的批量转换是 CPU 打包瓶颈之一。
+	var cOffs, cLens *C.int
+	if len(offs) > 0 {
+		cOffs = (*C.int)(unsafe.Pointer(&offs[0]))
 	}
-	cLens := make([]C.int, len(lens))
-	for i, v := range lens {
-		cLens[i] = C.int(v)
+	if len(lens) > 0 {
+		cLens = (*C.int)(unsafe.Pointer(&lens[0]))
 	}
 
 	cSalt, freeSalt := cBytes(salt)
@@ -302,9 +303,9 @@ func verifyHashBeginNative(algo int, data []byte, offs, lens []int32, salt, extr
 	rc := int(C.gyhost_cuda_verify_hash_begin(
 		C.int(algo),
 		(*C.char)(unsafe.Pointer(&data[0])), C.int(len(data)),
-		(*C.int)(unsafe.Pointer(&cOffs[0])),
-		(*C.int)(unsafe.Pointer(&cLens[0])),
-		C.int(len(cOffs)),
+		cOffs,
+		cLens,
+		C.int(len(offs)),
 		(*C.char)(cSalt), C.int(len(salt)),
 		(*C.char)(cExtra), C.int(len(extra)),
 		(*C.char)(cCheck), C.int(len(check)),

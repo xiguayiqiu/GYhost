@@ -60,6 +60,15 @@ const (
 	HashRawSHA256 = 102
 	// HashRawSHA512 裸 SHA-512：sha512(pw) == Check（64 字节）。
 	HashRawSHA512 = 103
+	// HashRawMD4 裸 MD4：md4(pw) == Check（16 字节）。
+	// NT 哈希（hashcat -m 1000）的底层就是 MD4 作用于密码的 UTF-16LE 编码，
+	// 因此该算法候选密码会先按 UTF-16LE 编码再下发。
+	HashRawMD4 = 104
+	// HashNTMD4 NT 哈希（hashcat -m 1000）：md4(utf16le(pw)) == Check（16 字节）。
+	// 与 HashRawMD4 的区别：候选密码以原始 UTF-8 下发，UTF-16LE 转换在 GPU
+	// 内核内完成（gy_nt_md4，ASCII 走快速路径）——CPU 只做字节拼接，不吃满
+	// 打包带宽，快哈希的 GPU 吞吐才能跑满。
+	HashNTMD4 = 105
 	// HashZIPAES WinZip AES：PBKDF2-HMAC-SHA1(pw, Salt, 1000, 2*KeyLen+2)，
 	// 校验 derived[2*KeyLen:] == Check[0:2] 且 HMAC-SHA1(derived[KeyLen:2*KeyLen], Data)[0:10] == Check[2:12]。
 	HashZIPAES = 110
@@ -406,6 +415,14 @@ func (t HashTarget) Validate() error {
 		if len(t.Check) != 16 {
 			return ErrParam
 		}
+	case HashRawMD4:
+		if len(t.Check) != 16 {
+			return ErrParam
+		}
+	case HashNTMD4:
+		if len(t.Check) != 16 {
+			return ErrParam
+		}
 	case HashRawSHA1:
 		if len(t.Check) != 20 {
 			return ErrParam
@@ -542,7 +559,7 @@ func (t HashTarget) Validate() error {
 // SupportedHash 判断该通用哈希算法编号是否支持 GPU 校验。
 func SupportedHash(algo int) bool {
 	switch algo {
-	case HashRawMD5, HashRawSHA1, HashRawSHA256, HashRawSHA512,
+	case HashRawMD5, HashRawMD4, HashNTMD4, HashRawSHA1, HashRawSHA256, HashRawSHA512,
 		HashZIPAES, HashZipCrypto, HashWPA2PMKID, HashWPA2EAPOL,
 		HashRAR5, HashRAR3HP, Hash7z, HashPDF, HashOffice:
 		return true
@@ -584,9 +601,11 @@ func utf16le(pw string) []byte {
 
 // utf16Encoded 报告该算法的候选口令是否要按 UTF-16LE 编码再下发
 // （内核拿到的就是编码后的字节流，pw_len 为编码后的字节数）。
+//
+// HashNTMD4 例外：它要求原始 UTF-8 下发，由内核自行转 UTF-16LE（见 gy_nt_md4）。
 func utf16Encoded(algo int) bool {
 	switch algo {
-	case HashRAR3HP, Hash7z, HashOffice:
+	case HashRawMD4, HashRAR3HP, Hash7z, HashOffice:
 		return true
 	}
 	return false
@@ -603,6 +622,14 @@ func HashPasswordFits(algo int, pw string) bool {
 		return false
 	}
 	switch algo {
+	case HashRawMD4:
+		// NT 哈希：UTF-16LE 编码后要放进 GY_MAX_PW=255 的缓冲，
+		// 即最多 127 个 UTF-16 码元（254 字节）。
+		return utf16Units(pw) <= 127
+	case HashNTMD4:
+		// 原始 UTF-8 下发，内核内转 UTF-16LE：受 GY_MAX_PW=255 限制的是
+		// 原始字节数（UTF-16LE 缓冲由内核局部数组承载，不受此限）。
+		return len(pw) <= MaxPasswordLen
 	case HashRAR3HP:
 		return utf16Units(pw) <= 64
 	case Hash7z, HashOffice:
@@ -820,6 +847,43 @@ func VerifyHashEnd(handle, device int) (int, error) {
 	delete(asyncAlive, device*16+handle)
 	asyncAliveMu.Unlock()
 	return idx, err
+}
+
+/*
+ * VerifyHashPreparedAsync — 高吞吐打包路径（对齐 hashcat 字典模式）。
+ *
+ * 与 VerifyHashAsync 的区别：候选不经过 []string，调用方直接把已经拍平的
+ * data/offs/lens 交过来（例如字典整块读入后按行建好索引，每批只是切片），
+ * CPU 侧零逐候选处理，只有一次 DMA 上传——这是 --gpu 跑到 1G+ 的关键。
+ *
+ * data 是候选字节区，offs[i]/lens[i] 定位第 i 个候选（相对 data 起点），
+ * 允许 data 包含行分隔符等多余字节（内核按 offs/lens 精确取用）。
+ * 其余语义与 VerifyHashAsync 一致。
+ */
+func VerifyHashPreparedAsync(t HashTarget, data []byte, offs, lens []int32, device int) (int, error) {
+	if !compiled() {
+		return -1, ErrNotCompiled
+	}
+	if err := t.Validate(); err != nil {
+		return -1, err
+	}
+	if len(data) == 0 || len(offs) == 0 || len(offs) != len(lens) {
+		return -1, ErrParam
+	}
+	if len(offs) > MaxBatch {
+		return -1, ErrParam
+	}
+	if device < 0 {
+		return -1, ErrParam
+	}
+	h, err := verifyHashBeginNative(t.Algo, data, offs, lens, t.Salt, t.Data, t.Check, t.IV, t.Iter, t.KeyLen, device)
+	if err != nil {
+		return -1, err
+	}
+	asyncAliveMu.Lock()
+	asyncAlive[device*16+h] = data
+	asyncAliveMu.Unlock()
+	return h, nil
 }
 
 /*

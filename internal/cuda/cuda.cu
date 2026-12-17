@@ -258,6 +258,193 @@ GY_HOSTDEV void gy_md5_final(GyMD5Ctx *c, uint8_t out[16]) {
     }
 }
 
+/* ============================ MD4 ============================ */
+
+struct GyMD4Ctx {
+    uint32_t state[4];
+    uint64_t nbytes;
+    uint8_t buf[64];
+    int buflen;
+};
+
+GY_TABLE(unsigned int, gy_md4_s,
+         3, 7, 11, 19, 3, 7, 11, 19, 3, 7, 11, 19, 3, 7, 11, 19,
+         3, 5, 9, 13, 3, 5, 9, 13, 3, 5, 9, 13, 3, 5, 9, 13,
+         3, 9, 11, 15, 3, 9, 11, 15, 3, 9, 11, 15, 3, 9, 11, 15);
+
+GY_HOSTDEV void gy_md4_transform(uint32_t state[4], const uint8_t block[64]) {
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t x[16];
+    for (int i = 0; i < 16; i++) {
+        x[i] = (uint32_t)block[i * 4] | ((uint32_t)block[i * 4 + 1] << 8) |
+               ((uint32_t)block[i * 4 + 2] << 16) | ((uint32_t)block[i * 4 + 3] << 24);
+    }
+
+    for (int i = 0; i < 48; i++) {
+        uint32_t f;
+        int g;
+        uint32_t k;
+        if (i < 16) {
+            f = (b & c) | ((~b) & d);
+            g = i;
+            k = 0;
+        } else if (i < 32) {
+            /* MD4 第 2 轮的 X 索引：0,4,8,12,1,5,9,13,...（与 MD5 的 5i+1 不同） */
+            int j = i - 16;
+            f = (b & c) | (b & d) | (c & d);
+            g = ((j & 3) << 2) | (j >> 2);
+            k = 0x5a827999u;
+        } else {
+            /* MD4 第 3 轮的 X 索引：0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15
+             * = 组基 {0,2,1,3} + 组内 {0,8,4,12}，均为 2-bit 位对调。 */
+            int j = i - 32;
+            f = b ^ c ^ d;
+            g = (((j >> 2) & 1) << 1 | ((j >> 2) & 2) >> 1) +
+                (((j & 1) << 3) | ((j & 2) << 1));
+            k = 0x6ed9eba1u;
+        }
+
+        uint32_t sum = a + f + k + x[g];
+        uint32_t rot = (sum << gy_md4_s[i]) | (sum >> (32 - gy_md4_s[i]));
+        uint32_t tmp = d;
+        d = c;
+        c = b;
+        b = rot; /* MD4 的 FF 是 a = ROTL(a + F + X)，不含 +b（与 MD5 不同） */
+        a = tmp;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+}
+
+GY_HOSTDEV void gy_md4_init(GyMD4Ctx *c) {
+    c->state[0] = 0x67452301u;
+    c->state[1] = 0xefcdab89u;
+    c->state[2] = 0x98badcfeu;
+    c->state[3] = 0x10325476u;
+    c->nbytes = 0;
+    c->buflen = 0;
+}
+
+GY_HOSTDEV void gy_md4_update(GyMD4Ctx *c, const void *data, int n) {
+    const uint8_t *p = (const uint8_t *)data;
+    c->nbytes += (uint64_t)n;
+    while (n > 0) {
+        int take = 64 - c->buflen;
+        if (take > n) {
+            take = n;
+        }
+        gy_copy(c->buf + c->buflen, p, take);
+        c->buflen += take;
+        p += take;
+        n -= take;
+        if (c->buflen == 64) {
+            gy_md4_transform(c->state, c->buf);
+            c->buflen = 0;
+        }
+    }
+}
+
+GY_HOSTDEV void gy_md4_final(GyMD4Ctx *c, uint8_t out[16]) {
+    const uint64_t bits = c->nbytes << 3;
+    const uint8_t pad = 0x80;
+    const uint8_t zero = 0;
+    uint8_t lenb[8];
+    int i;
+
+    gy_md4_update(c, &pad, 1);
+    while (c->buflen != 56) {
+        gy_md4_update(c, &zero, 1);
+    }
+    for (i = 0; i < 8; i++) {
+        lenb[i] = (uint8_t)(bits >> (8 * i));
+    }
+    gy_md4_update(c, lenb, 8);
+
+    for (i = 0; i < 4; i++) {
+        out[i * 4 + 0] = (uint8_t)(c->state[i]);
+        out[i * 4 + 1] = (uint8_t)(c->state[i] >> 8);
+        out[i * 4 + 2] = (uint8_t)(c->state[i] >> 16);
+        out[i * 4 + 3] = (uint8_t)(c->state[i] >> 24);
+    }
+}
+
+/*
+ * gy_nt_md4 — NT 哈希（hashcat -m 1000）：密码以原始 UTF-8 下发，这里在
+ * 内核内转 UTF-16LE 再算 MD4（RFC 1320），与 Go 侧 NT()/hashcat 完全一致。
+ *
+ * 快速路径：全 ASCII 密码的 UTF-16LE 就是「每字节后补 0」，无需物化缓冲，
+ * 逐字节喂给 MD4 即可——字典密码几乎全是 ASCII，这是主流情形。
+ * 慢速路径：含多字节 UTF-8 时按码元解码成 UTF-16LE（每码元 2 或 4 字节），
+ * 小缓冲累积后喂给 MD4。输出 16 字节。
+ */
+GY_HOSTDEV int gy_nt_md4(const uint8_t *pw, int pwlen, uint8_t out[16]) {
+    GyMD4Ctx c;
+    gy_md4_init(&c);
+
+    int ascii = 1;
+    for (int i = 0; i < pwlen; i++) {
+        if (pw[i] >= 0x80) {
+            ascii = 0;
+            break;
+        }
+    }
+    if (ascii) {
+        /* 每个 ASCII 字节 → UTF-16LE 两字节：低字节是原值、高字节是 0 */
+        uint8_t le[2];
+        for (int i = 0; i < pwlen; i++) {
+            le[0] = pw[i];
+            le[1] = 0;
+            gy_md4_update(&c, le, 2);
+        }
+        gy_md4_final(&c, out);
+        return 1;
+    }
+
+    /* 慢速路径：UTF-8 解码 → UTF-16LE（最多 4 字节/码元，缓冲够大） */
+    uint8_t le[4];
+    for (int i = 0; i < pwlen; ) {
+        uint8_t b0 = pw[i];
+        int n;
+        uint32_t cp;
+        if (b0 < 0x80) {
+            cp = b0;
+            n = 1;
+        } else if ((b0 & 0xE0) == 0xC0) {
+            cp = ((uint32_t)(b0 & 0x1F) << 6) | (pw[i + 1] & 0x3F);
+            n = 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(pw[i + 1] & 0x3F) << 6) | (pw[i + 2] & 0x3F);
+            n = 3;
+        } else {
+            cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(pw[i + 1] & 0x3F) << 12) |
+                  ((uint32_t)(pw[i + 2] & 0x3F) << 6) | (pw[i + 3] & 0x3F);
+            n = 4;
+        }
+        i += n;
+        if (cp < 0x10000) {
+            le[0] = (uint8_t)(cp);
+            le[1] = (uint8_t)(cp >> 8);
+            gy_md4_update(&c, le, 2);
+        } else {
+            /* 代理对：UTF-16 两码元 */
+            cp -= 0x10000;
+            uint32_t hi = 0xD800 + (cp >> 10);
+            uint32_t lo = 0xDC00 + (cp & 0x3FF);
+            le[0] = (uint8_t)(hi);
+            le[1] = (uint8_t)(hi >> 8);
+            gy_md4_update(&c, le, 2);
+            le[0] = (uint8_t)(lo);
+            le[1] = (uint8_t)(lo >> 8);
+            gy_md4_update(&c, le, 2);
+        }
+    }
+    gy_md4_final(&c, out);
+    return 1;
+}
+
 /* ============================ SHA-256 ============================ */
 
 struct GySHA256Ctx {
@@ -3135,6 +3322,18 @@ GY_HOSTDEV int gy_generic_hash_check(int algo,
         gy_md5_final(&c, d);
         return (checklen == 16) ? gy_memeq(d, cp, 16) : 0;
     }
+    if (algo == GYHOST_HASH_RAW_MD4) {
+        GyMD4Ctx c;
+        gy_md4_init(&c);
+        gy_md4_update(&c, pw, pwlen);
+        gy_md4_final(&c, d);
+        return (checklen == 16) ? gy_memeq(d, cp, 16) : 0;
+    }
+    if (algo == GYHOST_HASH_NT_MD4) {
+        /* 密码是原始 UTF-8，内核内转 UTF-16LE 再算 MD4（见 gy_nt_md4） */
+        gy_nt_md4((const uint8_t *)pw, pwlen, d);
+        return (checklen == 16) ? gy_memeq(d, cp, 16) : 0;
+    }
     if (algo == GYHOST_HASH_RAW_SHA1) {
         GySHA1Ctx c;
         gy_sha1_init(&c);
@@ -3253,6 +3452,8 @@ GY_HOSTDEV int gy_generic_hash_check(int algo,
 int gyhost_hash_supported(int algo) {
     switch (algo) {
         case GYHOST_HASH_RAW_MD5:
+        case GYHOST_HASH_RAW_MD4:
+        case GYHOST_HASH_NT_MD4:
         case GYHOST_HASH_RAW_SHA1:
         case GYHOST_HASH_RAW_SHA256:
         case GYHOST_HASH_RAW_SHA512:

@@ -17,6 +17,7 @@ import (
 	"gyhost/internal/cuda"
 	"gyhost/internal/i18n"
 	"gyhost/internal/mask"
+	"gyhost/internal/utils"
 )
 
 // Options 爆破参数。
@@ -170,7 +171,7 @@ func (b *wordBatch) consumeN(dst *atomic.Int64, n int) {
 type session struct {
 	opts     Options
 	targets  []*target
-	progress *reporter
+	progress *utils.ProgressReporter
 	cancel   context.CancelFunc
 
 	checked   atomic.Int64
@@ -190,7 +191,7 @@ func (s *session) hit(t *target, password string) {
 	s.results = append(s.results, r)
 	s.resultsMu.Unlock()
 
-	s.progress.emit(func() {
+	s.progress.Emit(func() {
 		if s.opts.OnCrack != nil {
 			s.opts.OnCrack(r)
 		}
@@ -218,7 +219,7 @@ func (s *session) notice(level NoticeLevel, msg string) {
 	if s.opts.OnNotice == nil {
 		return
 	}
-	s.progress.emit(func() {
+	s.progress.Emit(func() {
 		s.opts.OnNotice(level, msg)
 	})
 }
@@ -287,11 +288,11 @@ func Crack(opts Options) (*Report, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	progress := newReporter(opts.Progress)
+	progress := utils.NewProgressReporter(opts.Progress)
 	start := time.Now()
 	s := &session{opts: opts, targets: targets, progress: progress, cancel: cancel}
 
-	progress.start(func(maxCols int) string { return progressLine(start, s, maxCols) })
+	progress.Start(func(maxCols int) string { return progressLine(start, s, maxCols) })
 
 	if maskExpr != nil {
 		s.notice(NoticeInfo, i18n.Tf("hashac.mask.keyspace",
@@ -305,7 +306,7 @@ func Crack(opts Options) (*Report, error) {
 	} else {
 		s.runCPU(ctx, src, threadsOf(opts))
 	}
-	progress.stopAndWait()
+	progress.StopAndWait()
 
 	report.Duration = time.Since(start)
 	report.WordlistLen = s.checked.Load()

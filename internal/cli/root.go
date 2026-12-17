@@ -17,7 +17,7 @@ import (
 )
 
 // Version GYhost 版本号。
-const Version = "0.1.4"
+const Version = "0.1.5"
 
 // flagRow 是一行全局参数说明。
 // syntax 已经包含 pflag 风格的前导空格，便于直接对齐输出。
@@ -234,7 +234,7 @@ func (a *App) printGroups() {
 // helpGroupForeground 返回分组主色，沿用 GYscan/Client 的语义配色。
 func helpGroupForeground(group string) color.Attribute {
 	switch group {
-	case i18n.T("shadow.group"), i18n.T("hashdump.group"), i18n.T("hashcat.group"), i18n.T("hashac.group"):
+	case i18n.T("shadow.group"), i18n.T("hashdump.group"), i18n.T("hashcat.group"), i18n.T("hashac.group"), i18n.T("winhash.group"):
 		return color.FgHiMagenta
 	case i18n.T("net.group"):
 		return color.FgHiBlue

@@ -16,6 +16,7 @@ import (
 	"gyhost/modules/mem"
 	"gyhost/modules/net"
 	"gyhost/modules/shadow"
+	"gyhost/modules/winhash"
 )
 
 func main() {
@@ -26,6 +27,7 @@ func main() {
 	registry.MustRegister(hashdump.New())
 	registry.MustRegister(hashcat.New())
 	registry.MustRegister(hashac.New())
+	registry.MustRegister(winhash.New())
 	registry.MustRegister(net.New())
 	registry.MustRegister(mem.New())
 

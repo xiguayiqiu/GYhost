@@ -181,6 +181,41 @@ gyhost hashac -i hashes.txt -m '?l?l?d?d'       # 掩码穷举，实时生成候
   上限 64 KiB（hashcat 自己的 hc22000 解析只接受 256 字节以内的 EAPOL 字段，
   `hashdump` 从抓包转出来的行可能更长，这类目标以前会被 384 字节通用上限挡回 CPU）
 
+### winhash —— Windows 密码哈希计算
+
+计算 Windows 常见的密码派生哈希（分组：哈希计算），对齐 pypykatz 的 `winhash` 模块，
+算法逐字节一致。可用于验证测试数据、复现 Responder / hashcat 样例。
+
+```bash
+gyhost winhash -p password                     # LM + NT（默认）
+gyhost winhash -p password -u alice -t dcc,dcc2
+gyhost winhash -i passlist.txt -t nt -o nt.txt  # 批量计算并写文件
+```
+
+- **六种哈希**：LM（ASCII 大写 + DES，仅支持 ASCII 密码）、NT（MD4 + UTF-16LE，`-m 1000`）、
+  NTLMv2 响应密钥、DCC（m$cache 1）、DCC2（m$cache 2，`-m 2100`，默认 10240 次迭代，底层 PRF 为 SHA1）、
+  NetNTLMv2（`-m 5600`）
+- **输入**：`-p` 单条/多条密码（原样保留，不做逗号拆分），或 `-i` 密码列表文件（每行一个，可同时使用）
+- **输出**：结果走 stdout（每行 `类型 = 值`），提示与统计走 stderr；`-o` 写文件（每行 `类型:值`）
+- **NetNTLMv2 直接给出完整 hashcat / Responder 行**：`用户::域名:挑战:响应:Blob`，`-c`/`-b` 填十六进制
+  挑战值与 Blob，配 `-u`/`-d` 即可复算抓包里的响应
+- **三个解密操作**（对齐 pypykatz 的 `crypto` 子命令）：
+  - `gyhost winhash gppass <base64>` —— Group Policy 密码（AES-256-CBC 固定密钥）
+  - `gyhost winhash vnc <hex>` —— VNC 密码（DES-CBC 固定密钥）
+  - `gyhost winhash ofscan <值|文件>` —— TrendMicro OfficeScan 配置密码（`!CRYPT!` / `!CRYPTEX!` / `!CRYPTEX3!`，
+    给文件时按行解析，单条失败不中断），均支持 `-o` 写文件与 `-q` 静默
+- **取证提取**（对齐 pypykatz 的 `registry` 与 `lsadecryptor`）：
+  - `gyhost winhash sam -i SAM.save -s SYSTEM.save` —— 从注册表 hive 提取 bootkey 与各本地账户的
+    LM/NT 哈希（自实现 regf hive 解析器；输出与 pypykatz 逐字节一致）
+  - `gyhost winhash lsa -i lsass.dmp` —— 解析 minidump 并遍历 LSA 登录会话，用 lsasrv.dll 中的
+    DES/AES 密钥解密凭证，输出 NT / SHA1 / DPAPI 哈希；覆盖 pypykatz 全部认证包：
+    MSV（含 CREDMAN）、WDIGEST、Kerberos、SSP、LiveSSP、TSPKG、DPAPI、CloudAP
+  - `gyhost winhash lsa -i mem.raw` —— 物理内存镜像（VMware .vmem / dd raw）自动识别，
+    自实现页表遍历（PML4 定位 + VA→PA 转换 + 签名反查），无需模块表即可提取
+  - `gyhost winhash lsa -l` —— Windows 上直接读取运行中的 LSASS 进程（需管理员权限），
+    无需 dump 文件；配合 `-w` 一键破解明文密码
+  - `sam`/`lsa` 均可加 `-w [密码字典]`：提取 NT 哈希后直接字典破解出明文密码
+
 ### net —— pcap/cap 网络分析
 
 离线分析 `pcap` / `pcapng` 抓包文件的网络流量（分组：网络分析）。只读本地文件，不发包、不联网。
@@ -527,7 +562,7 @@ modules/proc/
 `internal/cuda` 的静态库默认用 `-arch=native` 编译：直接生成与本机 GPU 匹配的 cubin。
 不给架构时只嵌入 PTX，驱动要在首次启动内核时现场 JIT 整个模块（本机实测接近一分钟，
 表现为「--gpu 跑起来先卡住」）。交叉编译请显式指定，例如
-`cmake -S . -B build -DGYHOST_GPU=ON -DGYHOST_CUDA_ARCH=86`。
+`make -C internal/cuda ARCH=sm_86`（或 `./build.sh` 时设 `GYHOST_CUDA_ARCH=86`）。
 
 ## 掩码（暴力枚举）
 
@@ -562,112 +597,66 @@ gyhost hashac -i hashes.txt -m '?a?a?a?a' --gpu     # 4 位全字符 + GPU
 
 ## 构建
 
-> **构建系统已从 Makefile 迁移到 CMake**，仓库中不再有 `Makefile`。
-> 如果你之前用 `make` 构建，现在改用下面的 CMake 命令；完整对照见
-> [从 make 迁移](#从-make-迁移)。需要 CMake 3.24+。
+构建入口是 Makefile（纯 Go 工程，make 只负责编排：探测 nvcc → 编 CUDA 静态库 → 调 go build）。
 
 依赖：
 
 - Go 1.27+
-- CMake 3.24+（构建入口）
+- make
 - CUDA Toolkit（可选，用于 GPU 加速）
 
 ```bash
-cmake -S . -B build && cmake --build build   # 自动：找到 nvcc 就启用 GPU(CUDA)
-cmake -S . -B build -DGYHOST_GPU=OFF         # 强制纯 CPU，二进制可在任意机器运行
+make              # 自动：找到 nvcc 就启用 GPU(CUDA)，否则回退纯 CPU
+make cpu          # 强制纯 CPU，二进制可在任意机器运行
 ```
 
-可用选项：
-
-| 选项 | 默认 | 说明 |
-| --- | --- | --- |
-| `GYHOST_GPU` | `AUTO` | `AUTO` 自动探测 nvcc；`ON` 强制启用（缺 nvcc 直接报错）；`OFF` 纯 CPU |
-| `GYHOST_CUDA_ARCH` | `native` | CUDA 目标架构，如 `native` / `86` / `80` |
-| `GYHOST_BUILD_TESTS` | `ON` | 是否注册 CTest 测试 |
-
-其它命令：
+可用目标：
 
 ```bash
-cmake --build build --target gyhost-help  # 本项目的完整用法说明
-cmake -P cmake/GYhostHelp.cmake           # 同上，无需先 configure
-cmake --build build --target gyhost-cpu  # 强制纯 CPU
-cmake --build build --target cuda-lib    # 只编译 CUDA 静态库 libgyhost_cuda.a
+make help        # 本项目的完整用法说明
+make cuda-lib    # 只编译 CUDA 静态库 libgyhost_cuda.a
+make ARCH=sm_86  # 指定 CUDA 目标架构（交叉编译时用）
+make test        # 单元测试（go test ./...）
+make test-gpu    # 单元测试（-tags cuda，需先 make -C internal/cuda）
+make vet         # go vet（CPU 与 CUDA 两种构建形态都检查）
+make fmt         # 列出未 gofmt 的文件（应为空）
+make clean       # 清理产物（二进制 + CUDA 静态库）
 ```
 
-> 查看帮助请用上面两条。`cmake help` 无效——CMake 会把 `help` 当成源码目录路径，
-> 报 `The source directory ".../help" does not exist`；`cmake --help` 显示的是 CMake
-> 自身的用法，不是本项目的。目标名也不能叫 `help`，那是 CMake 的保留名。
-
-### 从 make 迁移
-
-旧 Makefile 的每个目标都有 CMake 对应实现，行为一致：
-
-| 旧命令 | 新命令 |
-| --- | --- |
-| `make` / `make build` / `make gpu` | `cmake -S . -B build && cmake --build build` |
-| `make cpu` | `cmake -S . -B build -DGYHOST_GPU=OFF`，或 `--target gyhost-cpu` |
-| `make cuda-lib` | `cmake --build build --target cuda-lib` |
-| `make test` | `ctest --test-dir build`，或 `--target test` |
-| `make test-gpu` | `ctest --test-dir build -R go-test-gpu`（需启用 CUDA） |
-| `make vet` | `cmake --build build --target vet` |
-| `make fmt` | `cmake --build build --target fmt` |
-| `make clean` | `./clean.sh` |
-| `make help` | `cmake -P cmake/GYhostHelp.cmake` |
-| `make -C internal/cuda ARCH=sm_86` | `cmake -S . -B build -DGYHOST_CUDA_ARCH=86` |
-
-多平台交叉编译仍用 `./build.sh`（内部也已全部改为调用 CMake）。
-
-> 迁移背景与遇到的 CMake 陷阱见 [`LOG.md`](LOG.md) 的 `[0.1.3]`
-> 「变更 → 构建系统从 Makefile 迁移到 CMake」。
+> CUDA 架构默认 `native`：直接生成与本机 GPU 匹配的 cubin。不给架构时 nvcc 只嵌入
+> PTX，驱动要在首次启动内核时现场 JIT 整个模块（本机实测接近一分钟，表现为
+> 「--gpu 跑起来先卡住」）。交叉编译请显式指定 `make ARCH=sm_86`（或
+> `./build.sh` 时设 `GYHOST_CUDA_ARCH=86`）。
 
 ### 清理
 
-一条命令清光所有 CMake 与 `go build` 产物，只留源码和构建脚本：
+一条命令清光所有 `go build` 与 CUDA 编译产物，只留源码和构建脚本：
 
 ```bash
-./clean.sh          # 构建产物 + CMake 缓存（保留 dist/ 发布产物）
-./clean.sh --all    # 连 dist/、build-dist/、build-cuda/ 一并清
-./clean.sh --dist   # 只清发布产物与交叉编译目录
+./clean.sh          # 构建产物（保留 dist/ 发布产物）
+./clean.sh --all    # 连 dist/ 发布产物一起清
+./clean.sh --dist   # 只清发布产物
 ```
 
-清理范围：构建目录（`build/`、`build-*/`）、`go build` 产物、CUDA 静态库与中间文件、CMake 缓存
-（`CMakeCache.txt`、`CMakeFiles/`、`cmake_install.cmake`、`CTestTestfile.cmake`）、
-in-source 配置残留、构建日志。也可从 CMake 调用：`cmake --build build --target gyhost-distclean`。
-
-只想局部清理时：
-
-| 命令 | 清理范围 |
-| --- | --- |
-| `cmake --build build --target gyhost-clean` | `go build` 产物（构建目录内的二进制） |
-| `cmake --build build --target clean` | 仅 CMake 自身的中间文件，**不删** go build 的二进制 |
-| `rm -rf build && cmake -S . -B build` | 整个构建目录（含 `CMakeCache.txt`），彻底重来 |
-| `cmake -S . -B build --fresh` | 重置缓存但保留目录 |
-| `./build.sh clean` | `dist/`、`build-dist/`、`build-cuda/`、构建日志、CUDA 静态库 |
-
-> 生成器的 `clean` 删不掉本项目的二进制：产物出自 `add_custom_target` + `go build`，
-> 不像 `add_executable` 那样自动登记输出。要删二进制得用 `gyhost-clean` 或 `clean.sh`。
-> 同理，`clean` 与 `help` 都是 CMake 保留目标名，不能直接用作 `add_custom_target` 的名字。
+清理范围：根目录二进制（`gyhost`、`gyhost-cpu`、`gyhost.exe`）、CUDA 静态库与中间文件
+（`internal/cuda/libgyhost_cuda.a`、`cuda.o`）、构建日志（`*.log`）。
+`make clean` 只删二进制与 CUDA 静态库，`./clean.sh` 的粒度更细。
 
 CUDA 静态库落在 `internal/cuda/`（cgo 按源码目录做 `-L` 链接，不能放构建目录），需单独删：
 
 ```bash
-rm -f internal/cuda/libgyhost_cuda.a   # clean.sh 与 build.sh clean 都已包含
+rm -f internal/cuda/libgyhost_cuda.a   # make clean / clean.sh / build.sh clean 都已包含
 ```
-
-> **关于 `Makefile`**：构建系统已从手写 Makefile 迁移到 CMake，仓库里不再有 Makefile。
-> 但若有人误做 in-source 配置（`cmake .` 不带 `-B`），CMake 会在根目录和 `internal/cuda/`
-> 生成同名 `Makefile`（首行是 `CMAKE generated file: DO NOT EDIT!`），看起来像没删干净的源码。
-> `clean.sh` 按首行判定只删这种生成物；`.gitignore` 也已按路径忽略这两个文件。
 
 也可以直接用 go 命令：
 
 ```bash
 go build -o gyhost .             # 纯 CPU
-go build -tags cuda -o gyhost .  # 带 GPU（需先 cmake --build build --target cuda-lib）
+go build -tags cuda -o gyhost .  # 带 GPU（需先 make -C internal/cuda）
 ```
 
-> 多平台交叉编译（Windows / Linux / macOS / Termux 发布产物）仍用 `build.sh`，
-> 它按 `GOOS/GOARCH` 出包，不走 CMake。
+> 多平台交叉编译（Windows / Linux / macOS / Termux 发布产物）用 `./build.sh`，
+> 它按 `GOOS/GOARCH` 出包（内部也是 go build + `make -C internal/cuda`）。
 
 ## 使用
 
@@ -750,12 +739,13 @@ sudo ./gyhost hashac -i hashes.txt -p wordlist.txt --gpu -o cracked.txt   # GPU 
 ```
 GYhost/
 ├── main.go          # 入口：注册模块并交给 CLI 分发
-├── CMakeLists.txt    # 构建/测试入口（驱动 go build）
-├── cmake/           # GYhostHelp.cmake：项目用法说明（--target gyhost-help / -P 脚本）
+├── Makefile         # 构建入口（探测 nvcc → 编 CUDA 静态库 → go build）
+├── build.sh         # 多平台交叉编译（Windows/Linux/macOS/Termux 发布产物）
+├── clean.sh         # 彻底清理构建产物
 ├── internal/        # 核心框架（与具体模块无关）
 │   ├── cli/         # CLI 根命令与横幅
 │   ├── module/      # 模块契约与注册表
-│   ├── cuda/        # CUDA GPU 加速
+│   ├── cuda/        # CUDA GPU 加速（含 Makefile 编 libgyhost_cuda.a）
 │   ├── pcap/        # pcap/pcapng 容器读取（net 与 hashdump 的无线抓包共用）
 │   ├── mem/         # 内存分析内核（区域/字符串/熵/雕取/行为规则/补丁，跨平台）
 │   ├── proc/        # 进程分析内核（进程模型/匹配/排序/过滤/进程树/文件恢复，跨平台）
@@ -810,10 +800,9 @@ LANG=en_US.UTF-8 ./gyhost   # 英文
 ## 测试
 
 ```bash
-ctest --test-dir build                # 单元测试（CUDA 配置下会自动多跑一份 -tags cuda）
-cmake --build build --target test     # 同上
-cmake --build build --target vet      # 静态检查（CPU/CUDA 两种构建形态）
-cmake --build build --target fmt      # 列出未 gofmt 的文件（应为空）
+make test       # 单元测试（go test ./...）
+make vet        # 静态检查（CPU/CUDA 两种构建形态）
+make fmt        # 列出未 gofmt 的文件（应为空）
 ```
 
 ## 许可证

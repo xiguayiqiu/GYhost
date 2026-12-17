@@ -44,6 +44,8 @@ extern "C" {
 #define GYHOST_HASH_RAW_SHA1 101
 #define GYHOST_HASH_RAW_SHA256 102
 #define GYHOST_HASH_RAW_SHA512 103
+#define GYHOST_HASH_RAW_MD4 104 /* 裸 MD4（密码按 UTF-16LE 编码后由 Go 侧下发） */
+#define GYHOST_HASH_NT_MD4 105  /* NT 哈希（-m 1000）：密码以原始 UTF-8 下发，GPU 内核内转 UTF-16LE 再算 MD4 */
 #define GYHOST_HASH_ZIP_AES 110
 #define GYHOST_HASH_ZIPCRYPTO 111 /* ZipCrypto 传统加密（-m 17200/17210），弱校验 */
 #define GYHOST_HASH_WPA2_PMKID 120

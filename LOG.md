@@ -8,10 +8,50 @@
 
 ---
 
-## [未发布]
+## [0.1.5] — 2026-12-16
 
 ### 新增
 
+- **`winhash` —— 计算 Windows 密码哈希**：参考项目 pypykatz 的 `winhash` 模块，
+  支持 LM / NT / NTLMv2 响应密钥 / DCC / DCC2 / NetNTLMv2 六种哈希，
+  单条（`-p`，可重复）或批量列表（`-i`，可同时使用）两种输入；
+  结果带类型标签输出，`-o` 可写文件。NetNTLMv2 直接给出 hashcat `-m 5600` /
+  Responder 格式的完整行；DCC2 底层 PRF 为 SHA1（与 Windows NL$ 缓存算法一致）。
+  算法逐字节对齐参考实现，单元测试期望值全部由参考实现（unicrypto 运行时）生成。
+- **`winhash` 新增三个解密操作**（对齐 pypykatz 的 `crypto` 子命令）：
+  `gppass`（Group Policy 密码，AES-256-CBC 固定密钥）、`vnc`（VNC 密码，DES-CBC 固定密钥）、
+  `ofscan`（TrendMicro OfficeScan 配置，支持 `!CRYPT!` / `!CRYPTEX!` / `!CRYPTEX3!` 三种格式，
+  给文件路径时按行解析、单条失败不中断）。`!CRYPT!` 的自定义位洗牌算法与 CRC 校验逐字节对齐
+  参考实现（table 常量由脚本从 pypykatz 源码转录）。
+- **`winhash` 新增取证提取**（对齐 pypykatz 的 `registry` 与 `lsadecryptor`）：
+  - `gyhost winhash sam -i SAM.save -s SYSTEM.save` —— 从注册表 hive 提取 bootkey 与
+    各本地账户的 LM/NT 哈希（自实现 regf hive 解析器，含 RC4/AES 的 hashed bootkey 派生与
+    双 DES 的 rid 密钥解密），输出与 pypykatz 逐字节一致。
+  - `gyhost winhash lsa -i lsass.dmp` —— 解析 minidump（MDMP）并遍历 LSA 登录会话，
+    用 lsasrv.dll 中的 DES/AES 密钥解密凭证，输出 NT / SHA1 / DPAPI 哈希；完整覆盖
+    pypykatz 的全部认证包：MSV（含会话内 CREDMAN）、WDIGEST、Kerberos（含 AES 密钥
+    与票据元数据）、SSP、LiveSSP、TSPKG、DPAPI（masterkey 与 GUID）、CloudAP（PRT）。
+    会话字段与各包输出均与 pypykatz 参考实现逐字段一致（单样本验证）。
+  - `sam`/`lsa` 均支持 `-w [密码字典]`：提取 NT 哈希后用字典逐个校验，直接给出
+    明文密码（内置 MD4 校验，逐行流式读取大字典，同哈希去重）。
+  - **`-w` 破解支持 `--gpu` 加速**（CUDA）：NT 哈希的底层是 MD4(UTF-16LE(pw))，
+    内核新增裸 MD4 实现（`internal/cuda`，标准向量校验通过）；`-g/--gpu` 时用
+    多槽位异步流水线批量喂 GPU（与 hashac 相同管线），超长候选与 GPU 故障自动
+    回退 CPU，GPU 命中仍由 CPU 复核。
+  - **`-w --gpu` 提速到 1G+ 候选/秒**：NT 哈希改为密码以原始 UTF-8 下发、UTF-16LE
+    转换在 GPU 内核内完成（`HashNTMD4`，ASCII 走快速路径），消除主机侧逐候选转码
+    瓶颈；破解改为 hashcat 字典模式——整个字典一次读入并行建行索引，之后每批只
+    切片提交（CPU 零逐候选处理、只有 DMA 上传）。实测打包路径可达 2G+ 候选/秒，
+    GPU 不再被主机饿着。
+  - **`-w` 破解进度条实时**：GPU 路径改为流式读入字典、边读边建索引（read 随读入
+    实时增长，大字典不再长时间停在 0）；`tried` 在提交批次时即计入，GPU 在飞期间
+    进度与速度实时反映。
+  - **`lsa` 支持物理内存镜像与 live 模式**：
+    - `-i` 自动识别 minidump 与物理内存镜像（VMware .vmem / qemu / dd raw）。
+      物理镜像用自实现页表遍历（PML4 定位 + 四级 VA→PA + 签名反查），不依赖模块表。
+    - `-l` 直接读取运行中的 LSASS 进程（仅 Windows，需管理员权限）：
+      CreateToolhelp32Snapshot 定位 lsass.exe → OpenProcess → EnumProcessModules
+      → ReadProcessMemory，无需任何 dump 文件即可提取并配合 `-w` 破解明文。
 - **`shadow` 支持 `$y$` yescrypt 破解**：现代发行版（Debian 13 / Ubuntu 24.04+ 等）
   的 shadow 默认用 yescrypt，此前本项目只能走 CPU。现在 CPU 与 GPU 两条路径都能校验 `$y$`，
   并且 CPU 侧不再逐候选重新解析哈希（参数与盐只解析一次）。
@@ -46,6 +86,16 @@
   出现在「跳过」列表里。
 - 去掉 `shadow --gpu` 关于 `$y$` yescrypt 的运行期提示（并发度受显存限制、
   小显存卡上多核 CPU 往往更快等说明已移入 README 的实测表）。
+- **构建系统从 CMake 迁回 Makefile**（`[0.1.3]` 曾从 Makefile 迁到 CMake）：
+  - 恢复根 `Makefile`（`make` / `make cpu` / `make cuda-lib` / `make test` /
+    `make test-gpu` / `make vet` / `make fmt` / `make clean` / `make help`），
+    默认 `make` 自动探测 nvcc，找到就编 `internal/cuda/libgyhost_cuda.a` 并走
+    `go build -tags cuda`，否则回退纯 CPU。
+  - 恢复 `internal/cuda/Makefile`（`ARCH` 默认 `native`，可用 `make ARCH=sm_86`
+    指定目标架构）。
+  - 删除 `CMakeLists.txt`（根与 `internal/cuda`）与 `cmake/GYhostHelp.cmake`；
+    `build.sh` 改为直接 `go build`（GPU 目标先 `make -C internal/cuda`），
+    `clean.sh` 与 `.gitignore` 同步去掉 CMake 相关内容。
 
 ### 修复
 
@@ -173,6 +223,7 @@
 
 - 上一版本（提交 `bffe1a8`）。具体变化未单独记录。
 
+[0.1.5]: https://github.com/xiguayiqiu/GYhost/releases/tag/v0.1.5
 [0.1.3]: https://github.com/xiguayiqiu/GYhost/releases/tag/v0.1.3
 [0.1.2]: https://github.com/xiguayiqiu/GYhost/releases/tag/v0.1.2
 [0.1.1]: https://github.com/xiguayiqiu/GYhost/releases/tag/v0.1.1

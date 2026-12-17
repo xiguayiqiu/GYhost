@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 #
-# GYhost 多平台构建脚本 —— 与 CMakeLists.txt 配套的一键发布构建
+# GYhost 多平台构建脚本 —— 与 Makefile 配套的一键发布构建
 #
 # 用法:
 #   ./build.sh                  # 构建全部可构建目标（无 GPU 全平台 + 本机可编的 GPU）
 #   ./build.sh nogpu            # 只构建无 GPU 版本
 #   ./build.sh gpu              # 只构建带 GPU 版本
-#   ./build.sh clean            # 清理 dist/、CMake 构建目录与 CUDA 中间产物
+#   ./build.sh clean            # 清理 dist/、交叉编译目录与 CUDA 中间产物
 #
-# 实现说明: 每个目标都走 CMake（见 CMakeLists.txt）配置+构建，脚本只决定编哪些。
-#   * 无 GPU 目标: 每目标一个 build-dist/<goos>-<goarch>/ 目录
-#   * GPU 目标   : 复用 build-cuda/，避免重复编译 cuda.cu
-#   * 构建日志   : build-dist/<目标>.log 与 build-cuda.log，失败时查看
+# 实现说明: 每个目标直接调 go build（GPU 目标先 make -C internal/cuda 编静态库），
+#   * 无 GPU 目标: 纯 Go 静态构建（CGO_ENABLED=0），可任意交叉编译
+#   * GPU 目标   : 复用一次编译好的 libgyhost_cuda.a，避免重复编译 cuda.cu
+#   * 构建日志   : dist/<目标>.log，失败时查看
 #
 # 可选架构过滤（第 2 个参数，按产物标签匹配）:
 #   ./build.sh nogpu amd64      # 仅 windows/linux/macos 的 amd64
@@ -107,75 +107,57 @@ match_filter() {
 
 # build_one 标签 GOOS GOARCH 是否GPU(0/1)
 #
-# 每个目标走一次独立的 CMake 配置+构建，产物直接落到 dist/。
-# 「交叉编译用什么参数」完全由 CMakeLists.txt 定义（GYHOST_TARGET_OS/ARCH、
-# GYHOST_OUTPUT、GYHOST_TRIMPATH），脚本只负责决定「编哪些目标」，
-# 两边不会各自维护一套参数而漂移。
+# 每个目标直接调 go build，产物落到 dist/。GPU 目标复用一次编译好的
+# libgyhost_cuda.a（ensure_cuda_lib），不重复编译 cuda.cu。
 build_one() {
 	local label="$1" goos="$2" goarch="$3" gpu="$4"
-	local ext="" suffix="" gmode="OFF"
+	local ext="" suffix="" tags=""
 	[ "$goos" = "windows" ] && ext=".exe"
-	[ "$gpu" = "1" ] && { suffix="-gpu"; gmode="ON"; }
+	if [ "$gpu" = "1" ]; then
+		suffix="-gpu"
+		tags="-tags cuda"
+		cgo=1
+	else
+		cgo=0
+	fi
 
 	local out="$DIST/${BIN}-v${VERSION}-${label}${suffix}${ext}"
-	# 每个目标一个构建目录：GOOS/GOARCH 是 CMake 缓存变量，
-	# 复用同一个目录会在目标切换时沿用上次的值。
-	#
-	# GPU 目标例外：CUDA 静态库始终是本机目标，且已在 build-cuda 里编过一遍。
-	# 若这里再用一个新目录，CMake 会把 129KB 的 cuda.cu 重编一次（纯浪费）。
-	# 所以 GPU 目标直接复用 build-cuda，让 CMake 的增量判断跳过重编。
-	local bdir log
-	if [ "$gpu" = "1" ]; then
-		bdir="${ROOT}/build-cuda"
-	else
-		bdir="${ROOT}/build-dist/${goos}-${goarch}"
+	local log="$out.log"
+
+	mkdir -p "$(dirname "$out")"
+
+	info "构建 ${label}${suffix}  (GOOS=${goos} GOARCH=${goarch} GPU=${cgo})"
+
+	# go 的构建缓存不跟踪 libgyhost_cuda.a：CUDA 库比产物新时普通 go build 会
+	# 链接到旧的静态库（cubin 架构不匹配 → --gpu 内核超时回退 CPU），故用 -a 强制。
+	local extra_args=""
+	if [ "$gpu" = "1" ] && [ "${CUDA_DIR}/libgyhost_cuda.a" -nt "$out" ]; then
+		extra_args="-a"
+		info "  CUDA 库已更新，强制重建链接（go build -a）"
 	fi
-	log="$bdir.log"
 
-	# 目标路径的父目录必须先建：shell 的 `> "$log"` 不会自动创建目录，
-	# 而 cmake -B 自己创建的是构建目录，日志写在它外面。
-	mkdir -p "$(dirname "$out")" "$(dirname "$log")"
-
-	info "构建 ${label}${suffix}  (GOOS=${goos} GOARCH=${goarch} GPU=${gmode})"
-
-	if ! cmake -S "$ROOT" -B "$bdir" \
-		-DGYHOST_GPU="$gmode" \
-		-DGYHOST_BUILD_TESTS=OFF \
-		-DGYHOST_TARGET_OS="$goos" \
-		-DGYHOST_TARGET_ARCH="$goarch" \
-		-DGYHOST_OUTPUT="$out" \
-		-DGYHOST_TRIMPATH=ON > "$log" 2>&1
+	if ! env GOOS="$goos" GOARCH="$goarch" CGO_ENABLED="$cgo" \
+		go build $extra_args $tags -trimpath -o "$out" . > "$log" 2>&1
 	then
-		err "CMake 配置失败: ${label}${suffix}（详见 ${bdir}.log）"
+		err "构建失败: ${label}${suffix}（详见 ${log}）"
 		FAILED=$((FAILED + 1))
 		return
 	fi
-
-	if cmake --build "$bdir" --target release >> "$log" 2>&1; then
-		ok "$(basename "$out")  $(du -h "$out" | cut -f1)"
-		BUILT=$((BUILT + 1))
-	else
-		err "构建失败: ${label}${suffix}（详见 ${bdir}.log）"
-		FAILED=$((FAILED + 1))
-	fi
+	ok "$(basename "$out")  $(du -h "$out" | cut -f1)"
+	BUILT=$((BUILT + 1))
 }
 
-# ensure_cuda_lib 按需编译一次 CUDA 静态库
-#
-# 走 CMake 而非 make（构建系统已从 Makefile 迁移到 CMakeLists.txt）。
-# 用一个独立的构建目录，与用户自己的 cmake -B build 互不干扰。
+# ensure_cuda_lib 按需编译一次 CUDA 静态库（make -C internal/cuda）
+# 不设 GYHOST_CUDA_ARCH 时交给 Makefile 自动探测（nvidia-smi → sm_XX），
+# 显式设置时才覆盖，避免默认 native 在无 GPU 环境静默编成 sm_75。
 ensure_cuda_lib() {
 	[ "$CUDA_LIB_READY" = "1" ] && return 0
 	command -v nvcc >/dev/null 2>&1 || { warn "未找到 nvcc，无法构建 CUDA 静态库"; return 1; }
-	command -v cmake >/dev/null 2>&1 || { warn "未找到 cmake，无法构建 CUDA 静态库"; return 1; }
-	local bdir="${ROOT}/build-cuda"
-	info "编译 CUDA 静态库: cmake --build ${bdir} --target gyhost_cuda"
-	cmake -S "${ROOT}" -B "${bdir}" -DGYHOST_GPU=ON \
-		-DGYHOST_BUILD_TESTS=OFF \
-		-DGYHOST_CUDA_ARCH="${GYHOST_CUDA_ARCH:-native}" >/dev/null 2>&1 \
-		|| { err "CMake 配置失败"; return 1; }
-	cmake --build "${bdir}" --target gyhost_cuda \
-		|| { err "CUDA 静态库编译失败"; return 1; }
+	info "编译 CUDA 静态库: make -C ${CUDA_DIR}${GYHOST_CUDA_ARCH:+ ARCH=${GYHOST_CUDA_ARCH}}"
+	if ! make -C "$CUDA_DIR" ${GYHOST_CUDA_ARCH:+ARCH=$GYHOST_CUDA_ARCH} >/dev/null 2>&1; then
+		err "CUDA 静态库编译失败"
+		return 1
+	fi
 	CUDA_LIB_READY=1
 }
 
@@ -209,13 +191,9 @@ run_gpu() {
 
 clean() {
 	rm -rf "$DIST"
-	# CMake 构建目录：每个交叉目标一个，外加本机 GPU 库目录。
-	rm -rf "${ROOT}/build-dist" "${ROOT}/build-cuda"
-	# 构建日志（每个目标一个，写在构建目录旁边）
-	rm -f "${ROOT}"/*.log
-	# CUDA 静态库落在 internal/cuda（cgo 的 -L${SRCDIR} 要求），需单独删。
+	# CUDA 静态库与中间目标落在 internal/cuda（cgo 的 -L${SRCDIR} 要求），需单独删。
 	rm -f "${CUDA_DIR}/cuda.o" "${CUDA_DIR}/libgyhost_cuda.a"
-	ok "已清理 ${DIST}、CMake 构建目录与 CUDA 中间产物"
+	ok "已清理 ${DIST} 与 CUDA 中间产物"
 }
 
 # ---------------------------------------------------------------- 入口
@@ -228,7 +206,7 @@ esac
 
 mkdir -p "$DIST"
 
-command -v cmake >/dev/null 2>&1 || { err "未找到 cmake，请先安装 CMake 3.24+"; exit 1; }
+command -v go >/dev/null 2>&1 || { err "未找到 go，请先安装 Go 1.27+"; exit 1; }
 
 info "GYhost v${VERSION}  主机: ${HOST_OS}/${HOST_ARCH}  产物目录: ${DIST}"
 [ -n "$FILTER" ] && info "架构过滤: ${FILTER}"
