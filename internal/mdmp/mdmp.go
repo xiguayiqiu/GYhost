@@ -195,14 +195,20 @@ func (m *Minidump) ReadAt(addr uint64, length int) ([]byte, bool) {
 	if length < 0 {
 		return nil, false
 	}
+	n := uint64(length)
 	for _, seg := range m.segments {
-		if addr >= seg.StartVA && addr+uint64(length) <= seg.EndVA {
-			fileOff := int(seg.BaseRva) + int(addr-seg.StartVA)
-			if fileOff+length > len(m.data) {
-				return nil, false
-			}
-			return m.data[fileOff : fileOff+length], true
+		if addr < seg.StartVA {
+			continue
 		}
+		rel := addr - seg.StartVA
+		if rel > seg.EndVA-seg.StartVA || n > seg.EndVA-addr {
+			continue
+		}
+		fileOff := seg.BaseRva + rel
+		if fileOff+n > uint64(len(m.data)) {
+			continue
+		}
+		return m.data[fileOff : fileOff+n], true
 	}
 	return nil, false
 }

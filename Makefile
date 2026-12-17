@@ -6,6 +6,13 @@
 #   make cpu           强制纯 CPU，二进制不依赖 CUDA
 #   make cuda-lib      只编译 internal/cuda 的静态库 libgyhost_cuda.a
 #   make ARCH=sm_86    指定 CUDA 目标架构（交叉编译时用）
+#   make all           构建全部平台（windows/linux/android × amd64/arm64，纯 CPU）
+#   make windows-amd64 构建 Windows amd64（纯 CPU，产物在 dist/）
+#   make windows-arm64 构建 Windows arm64
+#   make linux-amd64   构建 Linux amd64
+#   make linux-arm64   构建 Linux arm64
+#   make android-arm64 构建 Android/Termux arm64
+#   make android-amd64 构建 Android/Termux amd64（需设置 CC 指向 NDK clang，否则跳过）
 #   make test          单元测试（默认构建）
 #   make test-gpu      单元测试（-tags cuda，需要先有 libgyhost_cuda.a；无 GPU 时自动跳过用例）
 #   make vet           go vet（两种构建形态都检查）
@@ -19,10 +26,71 @@
 
 BIN      := gyhost
 CUDA_DIR := internal/cuda
+DIST     := dist
 
-.PHONY: all build gpu cpu cuda-lib test test-gpu vet fmt clean help
+.PHONY: all build gpu cpu cuda-lib test test-gpu vet fmt clean help \
+	windows-amd64 windows-arm64 linux-amd64 linux-arm64 android-arm64 android-amd64
 
-all: build
+# 交叉平台目标: 标签:GOOS:GOARCH（全部纯 CPU 静态构建，可任意交叉编译）
+PLATFORM_TARGETS = windows-amd64:windows:amd64 \
+                   windows-arm64:windows:arm64 \
+                   linux-amd64:linux:amd64 \
+                   linux-arm64:linux:arm64 \
+                   android-arm64:android:arm64 \
+                   android-amd64:android:amd64
+
+## all: 构建全部平台（windows/linux/android × amd64/arm64，纯 CPU）
+##
+## CUDA 静态库与工具链绑定平台，无法交叉编译，故全部平台目标均为无 GPU
+## 版本；本机带 GPU 版本用 `make build` / `make gpu` 单独构建。
+all: $(foreach t,$(PLATFORM_TARGETS),$(word 1,$(subst :, ,$(t))))
+	@echo "[*] 全部平台构建完成，产物见 $(DIST)/"
+	@cd $(DIST) && ls -lh
+
+# 通用交叉构建: $(call gox,GOOS,GOARCH,标签)
+define gox
+	@echo "[*] 构建 $(3)（GOOS=$(1) GOARCH=$(2)，纯 CPU）"
+	@mkdir -p $(DIST)
+	@env GOOS=$(1) GOARCH=$(2) CGO_ENABLED=0 go build -trimpath \
+		-o $(DIST)/gyhost-$(3)$(if $(filter windows,$(1)),.exe) .
+endef
+
+## windows-amd64: 构建 Windows amd64（纯 CPU，产物 dist/gyhost-windows-amd64.exe）
+windows-amd64:
+	$(call gox,windows,amd64,windows-amd64)
+
+## windows-arm64: 构建 Windows arm64（纯 CPU，产物 dist/gyhost-windows-arm64.exe）
+windows-arm64:
+	$(call gox,windows,arm64,windows-arm64)
+
+## linux-amd64: 构建 Linux amd64（纯 CPU，产物 dist/gyhost-linux-amd64）
+linux-amd64:
+	$(call gox,linux,amd64,linux-amd64)
+
+## linux-arm64: 构建 Linux arm64（纯 CPU，产物 dist/gyhost-linux-arm64）
+linux-arm64:
+	$(call gox,linux,arm64,linux-arm64)
+
+## android-arm64: 构建 Android/Termux arm64（纯 CPU，产物 dist/gyhost-android-arm64）
+android-arm64:
+	$(call gox,android,arm64,android-arm64)
+
+## android-amd64: 构建 Android/Termux amd64（需 Android NDK，产物 dist/gyhost-android-amd64）
+##
+## Go 工具链对 android/amd64 强制 cgo external 链接（CGO_ENABLED=0 无法交叉编译），
+## 需设置 CC 指向 NDK clang，例如:
+##   CC=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android21-clang \
+##     make android-amd64
+## 未设置 CC 时自动跳过，不影响 make all。
+android-amd64:
+	@echo "[*] 构建 android-amd64（GOOS=android GOARCH=amd64，需 cgo/NDK）"
+	@mkdir -p $(DIST)
+	@if [ -n "$$CC" ]; then \
+		env GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC="$$CC" go build -trimpath \
+			-o $(DIST)/gyhost-android-amd64 . ; \
+	else \
+		echo "[!] 跳过 android-amd64：android/amd64 强制 cgo external 链接，请设置 CC 指向 NDK clang（参见 make help / Makefile 注释）"; \
+	fi
 
 ## build: 默认构建 —— 有 nvcc 就启用 GPU (CUDA)，否则回退纯 CPU
 ##
@@ -76,6 +144,7 @@ fmt:
 
 clean:
 	rm -f $(BIN)
+	rm -rf $(DIST)
 	$(MAKE) -C $(CUDA_DIR) clean
 
 help:

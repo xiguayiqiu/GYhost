@@ -264,7 +264,106 @@ func (r *lsassReader) readString(us *unicodeString) (string, bool) {
 		}
 	}
 	s := decodeUTF16LEString(data)
-	return strings.TrimRight(s, "\x00"), true
+	s = strings.TrimRight(s, "\x00")
+	if !isReadableText(s) {
+		// 损坏数据按 UTF-16 硬解码出的乱码（如孤立代理、罕见区块字符
+		// 拼凑的垃圾）不能当真实用户名/域名显示，返回失败由调用方忽略。
+		return "", false
+	}
+	return s, true
+}
+
+// isReadableText 判断解码后的字符串是否像真实可读文本。
+//
+// 参考实现（pypykatz）用 Python 的 decode('utf-16-le')，遇到无效
+// UTF-16（奇数长度、孤立代理）会抛 UnicodeDecodeError，从而回退 hex。
+// Go 的 decodeUTF16LEString 对任意字节几乎总返回非空字符串，损坏数据
+// 会被硬解码成由孤立代理/罕见区块字符拼凑的乱码。这里用「常见文本字符
+// 占比」近似判断：真实用户名/域名/密码几乎只由常见文本字符组成，垃圾
+// 数据则混入大量罕见字符。不可读时由调用方过滤（用户名显示为空、
+// 密码回退 hex）。
+func isReadableText(s string) bool {
+	if s == "" {
+		return false
+	}
+	total, common := 0, 0
+	for _, r := range s {
+		if isJunkRune(r) {
+			// 出现明确垃圾区块字符（数学符号、印度系文字、CJK 部首补充等）
+			// 的字符串几乎不可能是真实文本，直接判不可读。
+			return false
+		}
+		total++
+		if isCommonTextRune(r) {
+			common++
+		}
+	}
+	// 常见文本字符占比 ≥ 60% 视为可读。
+	return common*10 >= total*6
+}
+
+// isJunkRune 判断字符是否属于「垃圾区块」。
+//
+// 真实用户名/域名/密码几乎不会使用这些区块：数学字母数字符号、
+// Letterlike Symbols、各类印度系文字（天城文/古木基文/泰文等）、
+// CJK 部首补充、带圈/括号数字、制表符等。垃圾数据硬解码后常混入。
+func isJunkRune(r rune) bool {
+	switch {
+	case r >= 0x0900 && r <= 0x0DFF: // 天城文/孟加拉文/古木基文/泰文等印度系
+		return true
+	case r >= 0x1200 && r <= 0x137F: // 埃塞俄比亚文
+		return true
+	case r >= 0x2000 && r <= 0x206F: // 通用标点（排除部分）
+		return r != ' ' && r != '\t'
+	case r >= 0x2100 && r <= 0x214F: // Letterlike Symbols（含 ⅄）
+		return true
+	case r >= 0x2150 && r <= 0x218F: // 数字形式
+		return true
+	case r >= 0x2300 && r <= 0x23FF: // 杂项技术符号
+		return true
+	case r >= 0x2460 && r <= 0x24FF: // 带圈数字/字母
+		return true
+	case r >= 0x25A0 && r <= 0x25FF: // 几何图形
+		return true
+	case r >= 0x2E80 && r <= 0x2EFF: // CJK 部首补充
+		return true
+	case r >= 0x1D400 && r <= 0x1D7FF: // 数学字母数字符号
+		return true
+	case r >= 0x1F000 && r <= 0x1FAFF: // 麻将/扑克/杂项符号与表情（密码罕见）
+		return true
+	}
+	return false
+}
+
+// isCommonTextRune 判断字符是否属于常见文本字符集。
+//
+// 覆盖：ASCII 可打印、Latin-1 补充、CJK 统一表意、假名、韩文音节、
+// 全角标点、常见空白。垃圾数据解码出的罕见区块（数学符号、天城文、
+// 各类扩展区、代理区）都不在列。
+func isCommonTextRune(r rune) bool {
+	switch {
+	case r >= 0x20 && r <= 0x7E: // ASCII 可打印
+		return true
+	case r >= 0xA0 && r <= 0x17F: // Latin-1 补充 + Latin 扩展-A
+		return true
+	case r == '　': // 全角空格
+		return true
+	case r >= 0x3000 && r <= 0x303F: // CJK 标点
+		return true
+	case r >= 0x3040 && r <= 0x30FF: // 平假名/片假名
+		return true
+	case r >= 0x3400 && r <= 0x4DBF: // CJK 扩展-A
+		return true
+	case r >= 0x4E00 && r <= 0x9FFF: // CJK 统一表意
+		return true
+	case r >= 0xF900 && r <= 0xFAFF: // CJK 兼容表意
+		return true
+	case r >= 0xAC00 && r <= 0xD7AF: // 韩文音节
+		return true
+	case r >= 0xFF00 && r <= 0xFFEF: // 全角/半角形式
+		return true
+	}
+	return false
 }
 
 // ---- LSA 密钥 ----
@@ -746,7 +845,10 @@ func (k *lsaKeys) decryptPassword(r *lsassReader, encrypted []byte, bytesExpecte
 	if bytesExpected {
 		return hex.EncodeToString(raw), raw
 	}
-	if s := decodeUTF16LEString(raw); s != "" || len(raw) == 0 {
+	// 尝试 UTF-16LE 解码；若结果不像可读文本（损坏数据/解密失败的垃圾），
+	// 回退 hex 显示，避免把乱码当密码输出（对齐参考实现 UnicodeDecodeError
+	// 回退 hex 的行为）。
+	if s := decodeUTF16LEString(raw); isReadableText(strings.TrimRight(s, "\x00")) {
 		return strings.TrimRight(s, "\x00"), raw
 	}
 	if isPrintableASCII(raw) {
@@ -864,11 +966,17 @@ func walkList(r *lsassReader, head, start uint64, maxWalk int, next func(addr ui
 	}
 }
 
+// maxAVLDepth 限制 AVL 树递归深度。AVL 树高度 O(log n)，正常内存里
+// 即使上千万节点深度也不超过 ~50；镜像损坏时左/右指针可能成环，
+// 若不限制会无限递归导致栈溢出（fatal error: stack overflow）。
+const maxAVLDepth = 256
+
 // walkAVL 遍历 AVL 树，收集 OrderedPointer 值（对齐 walk_avl）。
 //
 // nodePtr 指向 RTL_AVL_TABLE（或其中的 RTL_BALANCED_LINKS，布局相同起始）。
-func walkAVL(r *lsassReader, nodePtr uint64, out *[]uint64) {
-	if nodePtr == 0 {
+// depth 为剩余递归深度上限，防止损坏指针成环时栈溢出。
+func walkAVL(r *lsassReader, nodePtr uint64, out *[]uint64, depth int) {
+	if nodePtr == 0 || depth <= 0 {
 		return
 	}
 	r.move(nodePtr)
@@ -883,10 +991,10 @@ func walkAVL(r *lsassReader, nodePtr uint64, out *[]uint64) {
 		*out = append(*out, ordered)
 	}
 	if left != 0 {
-		walkAVL(r, left, out)
+		walkAVL(r, left, out, depth-1)
 	}
 	if right != 0 {
-		walkAVL(r, right, out)
+		walkAVL(r, right, out, depth-1)
 	}
 }
 

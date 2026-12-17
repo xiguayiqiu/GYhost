@@ -49,6 +49,7 @@ func (m *Module) runForensics(args []string) error {
 		live     bool
 		quiet    bool
 		gpu      bool
+		dump     bool
 	)
 	fs.StringVar(&input, "i", "", i18n.T("winhash.flag.fs_input"))
 	fs.StringVar(&input, "input", "", i18n.T("winhash.flag.fs_input"))
@@ -64,6 +65,7 @@ func (m *Module) runForensics(args []string) error {
 	fs.BoolVar(&quiet, "quiet", false, i18n.T("winhash.flag.quiet"))
 	fs.BoolVar(&gpu, "g", false, i18n.T("winhash.flag.gpu"))
 	fs.BoolVar(&gpu, "gpu", false, i18n.T("winhash.flag.gpu"))
+	fs.BoolVar(&dump, "dump", false, i18n.T("winhash.flag.dump"))
 	fs.Usage = func() { fmt.Println(m.Usage()) }
 
 	if err := fs.Parse(args[1:]); err != nil {
@@ -73,19 +75,31 @@ func (m *Module) runForensics(args []string) error {
 		}
 		return err
 	}
-	if op == "sam" && live {
+	if op == "sam" && (live || dump) {
 		return newErr(i18n.T("winhash.err.live_sam"))
 	}
-	if !live && input == "" {
-		fmt.Println(m.Usage())
-		return newErr(i18n.Tf("winhash.err.fs_input", op))
-	}
-
 	var notice io.Writer = os.Stderr
 	if quiet {
 		notice = nil
 	}
 	notify := noticePrinter(notice)
+
+	// --dump：直接转储运行中的 LSASS 进程内存（隐含 live），需要 -o 输出路径。
+	if dump {
+		if output == "" {
+			fmt.Println(m.Usage())
+			return newErr(i18n.T("winhash.err.dump_need_out"))
+		}
+		if err := dumpLSASS(output, notice); err != nil {
+			return err
+		}
+		notify(NoticeOK, i18n.Tf("winhash.info.dump_done", output))
+		return nil
+	}
+	if !live && input == "" {
+		fmt.Println(m.Usage())
+		return newErr(i18n.Tf("winhash.err.fs_input", op))
+	}
 
 	// 报告彩色仅在直接输出到终端（且不写文件）时启用，写文件保持纯文本。
 	useColor := output == "" && utils.IsTerminal(os.Stdout)
@@ -95,6 +109,11 @@ func (m *Module) runForensics(args []string) error {
 	var err error
 	switch op {
 	case "sam":
+		if wordlist != "" {
+			// sam 只提取账户哈希，不做字典破解（-w 仅对 lsa 生效）。
+			notify(NoticeInfo, i18n.T("winhash.info.sam_no_crack"))
+			wordlist = ""
+		}
 		report, targets, err = extractSAM(input, system, useColor)
 		if err != nil {
 			return err
@@ -170,19 +189,46 @@ func extractSAM(samPath, systemPath string, color bool) (string, []ntCrackTarget
 	}
 
 	var sb strings.Builder
-	sb.WriteString(i18n.T("winhash.fs.sam.title") + "\r\n")
-	sb.WriteString(i18n.Tf("winhash.fs.sam.machine", si.MachineName) + "\r\n")
-	sb.WriteString(i18n.Tf("winhash.fs.sam.ccs", si.CurrentControlSet) + "\r\n")
-	sb.WriteString(i18n.Tf("winhash.fs.sam.bootkey", si.BootKey) + "\r\n")
-	sb.WriteString(i18n.Tf("winhash.fs.sam.hbootkey", res.HBootKey) + "\r\n")
-	sb.WriteString(i18n.Tf("winhash.fs.sam.sid", res.MachineSID) + "\r\n")
+	sb.WriteString(styled(color, utils.StyleTitle, i18n.T("winhash.fs.sam.title")) + "\r\n")
+	sb.WriteString(samKv(color, i18n.T("winhash.fs.sam.machine"), si.MachineName) + "\r\n")
+	sb.WriteString(samKv(color, i18n.T("winhash.fs.sam.ccs"), si.CurrentControlSet) + "\r\n")
+	sb.WriteString(samHashLine(color, i18n.T("winhash.fs.sam.bootkey"), si.BootKey) + "\r\n")
+	sb.WriteString(samHashLine(color, i18n.T("winhash.fs.sam.hbootkey"), res.HBootKey) + "\r\n")
+	sb.WriteString(samKv(color, i18n.T("winhash.fs.sam.sid"), res.MachineSID) + "\r\n")
 	var targets []ntCrackTarget
 	for _, u := range res.Users {
-		sb.WriteString(i18n.Tf("winhash.fs.sam.user",
-			u.User, u.RID, u.LM, u.NT) + "\r\n")
+		sb.WriteString(samUserLine(color, u) + "\r\n")
 		targets = append(targets, ntCrackTarget{user: u.User, rid: u.RID, nt: u.NT})
 	}
 	return sb.String(), targets, nil
+}
+
+// samKv 生成 SAM 报告的一行「标签: 值」；彩色时标签蓝色、值白色加粗。
+func samKv(color bool, label, value string) string {
+	if !color {
+		return label + ": " + value
+	}
+	return utils.Style(utils.StyleInfo, "%s", label) + ": " + utils.Style(utils.StyleBold, "%s", value)
+}
+
+// samHashLine 生成 SAM 报告的一行「标签: 值」；彩色时标签蓝色、值暗色（密钥/摘要）。
+func samHashLine(color bool, label, value string) string {
+	if !color {
+		return label + ": " + value
+	}
+	return utils.Style(utils.StyleInfo, "%s", label) + ": " + utils.Style(utils.StyleDim, "%s", value)
+}
+
+// samUserLine 生成 SAM 账户行（pypykatz 格式 user:rid:LM:NT:::）；
+// 彩色时用户名白色加粗、LM/NT 哈希暗色。
+func samUserLine(color bool, u SAMSecret) string {
+	if !color {
+		return i18n.Tf("winhash.fs.sam.user", u.User, u.RID, u.LM, u.NT)
+	}
+	user := utils.Style(utils.StyleBold, "%s", u.User)
+	lm := utils.Style(utils.StyleDim, "%s", u.LM)
+	nt := utils.Style(utils.StyleDim, "%s", u.NT)
+	return i18n.Tf("winhash.fs.sam.user", user, u.RID, lm, nt)
 }
 
 // extractLSASS 读取 lsass 内存转储（minidump 或物理内存镜像），生成报告文本。
@@ -196,6 +242,14 @@ func extractLSASS(path string, color bool) (string, []ntCrackTarget, error) {
 	switch {
 	case len(data) >= 4 && bytes.Equal(data[:4], []byte("MDMP")):
 		res, err = ParseLSASS(data)
+	case isRawDump(data):
+		// 进程 raw 镜像（dumpLSASS --dump 生成的 "GYHOSTRAW"）：按段表重建
+		// 虚拟地址映射，无需页表遍历。
+		rd, err2 := openRawDump(data)
+		if err2 != nil {
+			return "", nil, fmt.Errorf("%s: %w", i18n.T("winhash.err.raw_parse"), err2)
+		}
+		res, err = parseLSASSFrom(rd)
 	default:
 		// 非 minidump：尝试作为物理内存镜像解析（页表遍历）。
 		rm, err2 := openRawMem(data)
@@ -676,14 +730,8 @@ func crackNTGPU(dedup []ntCrackTarget, dictPath string, st *crackStats, notify f
 		notify(NoticeWarn, i18n.Tf("winhash.err.wordlist", err))
 		return nil
 	}
-	dict, offs, lens, unfit := indexDictStream(fh, st)
-	fh.Close()
-	if len(offs) == 0 && len(unfit) == 0 {
-		return nil
-	}
+	defer fh.Close()
 	cracked := map[string]string{}
-	// 超长行（超过 GPU 缓冲上限）在主机校验，与 GPU 流水线并行。
-	cpuCheckBatch(cracked, dedup, unfit, st)
 
 	numSlots := cuda.PipelineSlots()
 	if numSlots < 1 {
@@ -691,22 +739,29 @@ func crackNTGPU(dedup []ntCrackTarget, dictPath string, st *crackStats, notify f
 	}
 	const batchSize = 1 << 20
 
+	// slot 持有一块候选的独立 data/offs/lens（块内相对偏移）。
+	// 字典按块独立建索引：每块至多 batchSize 行，offs 是块内相对字节偏移，
+	// int32 足够（块 ≤ batchSize×255B），不会因整本字典超过 2GB 而溢出
+	// （此前 offs 用 int32 存全局绝对偏移，字典 > 2^31 字节时 data[segStart:]
+	// 越界 panic）。块数组在提交后不得复用（在飞的 GPU 批次仍引用其底层数组）。
 	type slot struct {
-		handle      int
-		globalStart int // 批首候选在 offs/lens 中的下标
-		n           int
+		handle int
+		data   []byte
+		offs   []int32
+		lens   []int32
+		n      int
 	}
 	slots := make([]*slot, numSlots)
 	slotIdx := 0
 	gpuOn := true
 	fallbackNoticed := false
 
-	// relOffs 复用缓冲：每批把绝对偏移换算成相对本批 data 起点的偏移。
+	// relOffs 复用缓冲：每批把块内绝对偏移换算成相对本批 data 起点的偏移。
 	relOffs := make([]int32, batchSize)
 
-	// 收指定槽位的结果：命中下标对应原始候选（返回下标不受任何转换影响）。
-	// VerifyHashEnd 等待该批 GPU 内核结束；若 GPU 挂起（内核不返回）会一直
-	// 卡住，加超时保护：超时后该批回退 CPU 并停用 GPU。
+	// collect 收指定槽位的结果：命中下标 idx 是块内下标，用 s.data/s.offs/s.lens
+	// 直接取回明文。VerifyHashEnd 等待该批 GPU 内核结束；若 GPU 挂起（内核
+	// 不返回）会一直卡住，加超时保护：超时后该批回退 CPU 并停用 GPU。
 	collect := func(s *slot) {
 		if s == nil {
 			return
@@ -724,11 +779,11 @@ func crackNTGPU(dedup []ntCrackTarget, dictPath string, st *crackStats, notify f
 				fallbackNoticed = true
 				notify(NoticeWarn, i18n.T("winhash.gpu.timeout"))
 			}
+			tmp := make([]string, 0, s.n)
 			for i := 0; i < s.n; i++ {
-				g := s.globalStart + i
-				unfit = append(unfit, string(dict[offs[g]:offs[g]+lens[g]]))
+				tmp = append(tmp, string(s.data[s.offs[i]:s.offs[i]+s.lens[i]]))
 			}
-			cpuCheckBatch(cracked, dedup, unfit, st)
+			cpuCheckBatch(cracked, dedup, tmp, st)
 			return
 		}
 		if verr != nil {
@@ -738,19 +793,18 @@ func crackNTGPU(dedup []ntCrackTarget, dictPath string, st *crackStats, notify f
 				fallbackNoticed = true
 				notify(NoticeWarn, i18n.Tf("winhash.gpu.runtime_error", verr))
 			}
+			tmp := make([]string, 0, s.n)
 			for i := 0; i < s.n; i++ {
-				g := s.globalStart + i
-				unfit = append(unfit, string(dict[offs[g]:offs[g]+lens[g]]))
+				tmp = append(tmp, string(s.data[s.offs[i]:s.offs[i]+s.lens[i]]))
 			}
-			cpuCheckBatch(cracked, dedup, unfit, st)
+			cpuCheckBatch(cracked, dedup, tmp, st)
 			return
 		}
 		if idx < 0 {
 			return
 		}
 		// GPU 命中：用 CPU 参考实现复核（与 CPU 路径共用 NT() 保持结果一致）。
-		g := s.globalStart + idx
-		pw := string(dict[offs[g] : offs[g]+lens[g]])
+		pw := string(s.data[s.offs[idx] : s.offs[idx]+s.lens[idx]])
 		if sum, err := NT(pw); err == nil {
 			h := hex.EncodeToString(sum)
 			for _, t := range dedup {
@@ -769,25 +823,26 @@ func crackNTGPU(dedup []ntCrackTarget, dictPath string, st *crackStats, notify f
 		slotIdx = 0
 	}
 
-	// flushRange 把全局索引 [start:end) 的候选提交到 GPU（或回退 CPU）。
-	// data 取覆盖这批候选的最小连续字节区间（行间 \n 无妨，内核按 offs/lens
-	// 精确取用），offs 换算为相对该区间的偏移。
-	flushRange := func(start, end int) {
-		if start >= end {
+	// flushBlock 把一整块候选提交到 GPU（或回退 CPU）。
+	// data 是块内连续字节区（行间无分隔符），offs/lens 为块内相对偏移，
+	// 内核按 offs/lens 精确取用。块在提交后不再复用其底层数组。
+	flushBlock := func(data []byte, offs, lens []int32) {
+		n := len(offs)
+		if n == 0 {
 			return
 		}
 		if !gpuOn {
-			for i := start; i < end; i++ {
-				unfit = append(unfit, string(dict[offs[i]:offs[i]+lens[i]]))
+			tmp := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				tmp = append(tmp, string(data[offs[i]:offs[i]+lens[i]]))
 			}
-			cpuCheckBatch(cracked, dedup, unfit, st)
+			cpuCheckBatch(cracked, dedup, tmp, st)
 			return
 		}
-		segStart := offs[start]
-		segEnd := offs[end-1] + lens[end-1]
-		n := end - start
+		segStart := offs[0]
+		segEnd := offs[n-1] + lens[n-1]
 		for i := 0; i < n; i++ {
-			relOffs[i] = offs[start+i] - segStart
+			relOffs[i] = offs[i] - segStart
 		}
 		// 环满先收最老的槽位，腾出位置再提交新批。
 		if slots[slotIdx] != nil {
@@ -797,7 +852,7 @@ func crackNTGPU(dedup []ntCrackTarget, dictPath string, st *crackStats, notify f
 		var h int
 		if err, ok := gpuCallTimeout(5*time.Second, func() error {
 			var e error
-			h, e = cuda.VerifyHashPreparedAsync(target, dict[segStart:segEnd], relOffs[:n], lens[start:end], dev.Index)
+			h, e = cuda.VerifyHashPreparedAsync(target, data[segStart:segEnd], relOffs[:n], lens, dev.Index)
 			return e
 		}); !ok || err != nil {
 			gpuOn = false
@@ -809,12 +864,13 @@ func crackNTGPU(dedup []ntCrackTarget, dictPath string, st *crackStats, notify f
 					notify(NoticeWarn, i18n.Tf("winhash.gpu.runtime_error", err))
 				}
 			}
-			for i := start; i < end; i++ {
-				unfit = append(unfit, string(dict[offs[i]:offs[i]+lens[i]]))
+			tmp := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				tmp = append(tmp, string(data[offs[i]:offs[i]+lens[i]]))
 			}
-			cpuCheckBatch(cracked, dedup, unfit, st)
+			cpuCheckBatch(cracked, dedup, tmp, st)
 		} else {
-			slots[slotIdx] = &slot{handle: h, globalStart: start, n: n}
+			slots[slotIdx] = &slot{handle: h, data: data, offs: offs, lens: lens, n: n}
 			slotIdx = (slotIdx + 1) % numSlots
 			// 提交即计入已校验：GPU 在飞期间进度/速度实时反映，
 			// 不必等收结果（收结果只负责命中与错误回退）。
@@ -822,14 +878,50 @@ func crackNTGPU(dedup []ntCrackTarget, dictPath string, st *crackStats, notify f
 		}
 	}
 
-	for i := 0; i < len(offs); i += batchSize {
-		end := i + batchSize
-		if end > len(offs) {
-			end = len(offs)
-		}
-		flushRange(i, end)
+	// 字典模式（对齐 hashcat -a 0）：流式读入，按块独立建索引并边读边提交。
+	// 每攒满 batchSize 行就 flushBlock 一整块——tried 与速度随读入实时增长，
+	// 大字典不会停在「校验 0 | 0次/秒」。每块用全新数组（在飞批次仍引用
+	// 其底层数组，不能复用被覆盖），块内偏移 int32 安全，不受字典总大小限制。
+	var unfit []string // 超长行（超过 GPU 缓冲上限），读完统一 CPU 校验
+	sc := bufio.NewScanner(fh)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	blockData := make([]byte, 0, 1<<20)
+	blockOffs := make([]int32, 0, batchSize)
+	blockLens := make([]int32, 0, batchSize)
+	flushCurrent := func() {
+		flushBlock(blockData, blockOffs, blockLens)
+		blockData = make([]byte, 0, 1<<20)
+		blockOffs = make([]int32, 0, batchSize)
+		blockLens = make([]int32, 0, batchSize)
 	}
-	collectAll() // 收尾：把仍在飞的批次都收回来
+	for sc.Scan() {
+		line := sc.Bytes()
+		// 去掉行尾 \r（CRLF 字典）
+		if n := len(line); n > 0 && line[n-1] == '\r' {
+			line = line[:n-1]
+		}
+		if len(line) == 0 {
+			continue
+		}
+		if len(line) > cuda.MaxPasswordLen {
+			unfit = append(unfit, string(line))
+			st.read.Add(1)
+			continue
+		}
+		blockOffs = append(blockOffs, int32(len(blockData)))
+		blockLens = append(blockLens, int32(len(line)))
+		blockData = append(blockData, line...)
+		st.read.Add(1)
+		if len(blockOffs) >= batchSize {
+			flushCurrent()
+		}
+	}
+	// 超长行（超过 GPU 缓冲上限）在主机校验。
+	if len(unfit) > 0 {
+		cpuCheckBatch(cracked, dedup, unfit, st)
+	}
+	flushCurrent() // 收尾：余下不足一批的候选
+	collectAll()   // 收尾：把仍在飞的批次都收回来
 	return cracked
 }
 

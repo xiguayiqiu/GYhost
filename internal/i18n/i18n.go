@@ -642,6 +642,7 @@ var messages = map[Lang]map[string]string{
   sam -i [SAM] -s [SYSTEM]   从 SAM+SYSTEM 提取账户 NT/LM 哈希与 bootkey
   lsa -i [lsass.dmp|镜像]    从 LSASS 转储（minidump/raw）提取凭证
   lsa -l                     直接读取运行中的 LSASS（Windows，需管理员）
+  lsa --dump -o [.dmp|.raw]  转储运行中的 LSASS 为镜像（Windows，需管理员）
   均可加 -w [字典] 破解 NT 哈希为明文；详情见 gyhost winhash <子命令> -h
 
 用法:
@@ -717,11 +718,11 @@ var messages = map[Lang]map[string]string{
 
 		// ---- winhash 取证报告 ----
 		"winhash.fs.sam.title":    "============== SAM hive secrets ==============",
-		"winhash.fs.sam.machine":  "机器名: %s",
-		"winhash.fs.sam.ccs":      "CurrentControlSet: %s",
-		"winhash.fs.sam.bootkey":  "Boot Key: %s",
-		"winhash.fs.sam.hbootkey": "HBoot Key: %s",
-		"winhash.fs.sam.sid":      "Machine SID: %s",
+		"winhash.fs.sam.machine":  "机器名",
+		"winhash.fs.sam.ccs":      "CurrentControlSet",
+		"winhash.fs.sam.bootkey":  "Boot Key",
+		"winhash.fs.sam.hbootkey": "HBoot Key",
+		"winhash.fs.sam.sid":      "Machine SID",
 		"winhash.fs.sam.user":     "%s:%d:%s:%s:::",
 
 		"winhash.fs.lsa.title":       "== LSASS secrets ==",
@@ -742,6 +743,11 @@ var messages = map[Lang]map[string]string{
 		"winhash.flag.wordlist":      "密码字典文件（提供后尝试破解提取出的 NT 哈希）",
 		"winhash.flag.live":          "直接读取运行中的 LSASS 进程（仅 Windows；需管理员权限）",
 		"winhash.flag.gpu":           "用 CUDA GPU 加速破解 NT 哈希（不可用时自动回退 CPU）",
+		"winhash.flag.dump":          "转储运行中的 LSASS 进程内存为镜像文件（-o 指定路径；.dmp 为 minidump，其余为 raw 进程镜像；仅 Windows）",
+		"winhash.err.dump_need_out":  "使用 --dump 时必须指定 -o 输出路径",
+		"winhash.err.dump_no_mem":    "无法读取 LSASS 进程内存（无已提交区域或读取全部失败）",
+		"winhash.info.dump_done":     "LSASS 内存已转储到 %s，可用 -i 重新分析",
+		"winhash.info.dump_progress": "转储中",
 		"winhash.err.live_platform":  "live 模式仅支持 Windows 系统",
 		"winhash.err.live_open":      "打开 LSASS 进程失败",
 		"winhash.err.live_lsass":     "未找到 lsass.exe 进程",
@@ -752,6 +758,7 @@ var messages = map[Lang]map[string]string{
 		"winhash.fs.crack.line2":     "%s:%s (NT %s)",
 		"winhash.info.cracked":       "[✓] 破解完成：破解 %d/%d | 字典 %s | 校验 %s | 平均 %s次/秒 | 耗时 %s",
 		"winhash.info.crack_none":    "[*] 破解完成：未命中（%d 个目标）| 字典 %s | 校验 %s | 平均 %s次/秒 | 耗时 %s",
+		"winhash.info.sam_no_crack":  "[*] sam 子命令只提取账户哈希，不进行字典破解（-w 仅对 lsa 生效，已忽略）",
 		"winhash.gpu.enabled":        "[✓] GPU 加速已启用: %s（%d MB 显存）",
 		"winhash.gpu.warmup":         "[*] 正在唤醒 GPU 并提升核心频率（约 %s）…",
 		"winhash.gpu.needs_root":     "[!] 启用 GPU 需要 root 权限（Windows 上为管理员），已回退 CPU 破解；请用 sudo 或以管理员身份重新运行",
@@ -2113,6 +2120,7 @@ Subcommands:
   sam -i [SAM] -s [SYSTEM]     extract account NT/LM hashes and bootkey from SAM+SYSTEM
   lsa -i [lsass.dmp|mem.raw]   extract credentials from an LSASS dump (minidump/raw)
   lsa -l                       read the running LSASS process (Windows only, needs admin)
+  lsa --dump -o [.dmp|.raw]    dump the running LSASS to an image (Windows only, needs admin)
   any can add -w [wordlist] to crack NT hashes to plaintext; see gyhost winhash <subcommand> -h
 
 Usage:
@@ -2188,11 +2196,11 @@ Examples:
 
 		// ---- winhash forensics report ----
 		"winhash.fs.sam.title":    "============== SAM hive secrets ==============",
-		"winhash.fs.sam.machine":  "Machine Name: %s",
-		"winhash.fs.sam.ccs":      "CurrentControlSet: %s",
-		"winhash.fs.sam.bootkey":  "Boot Key: %s",
-		"winhash.fs.sam.hbootkey": "HBoot Key: %s",
-		"winhash.fs.sam.sid":      "Machine SID: %s",
+		"winhash.fs.sam.machine":  "Machine Name",
+		"winhash.fs.sam.ccs":      "CurrentControlSet",
+		"winhash.fs.sam.bootkey":  "Boot Key",
+		"winhash.fs.sam.hbootkey": "HBoot Key",
+		"winhash.fs.sam.sid":      "Machine SID",
 		"winhash.fs.sam.user":     "%s:%d:%s:%s:::",
 
 		"winhash.fs.lsa.title":       "== LSASS secrets ==",
@@ -2213,6 +2221,11 @@ Examples:
 		"winhash.flag.wordlist":      "password wordlist (cracks the extracted NT hashes)",
 		"winhash.flag.live":          "read the running LSASS process directly (Windows only; needs admin)",
 		"winhash.flag.gpu":           "crack NT hashes with a CUDA GPU (falls back to CPU when unavailable)",
+		"winhash.flag.dump":          "dump the running LSASS process memory to an image (-o sets the path; .dmp = minidump, otherwise a raw process image; Windows only)",
+		"winhash.err.dump_need_out":  "--dump requires an -o output path",
+		"winhash.err.dump_no_mem":    "failed to read LSASS process memory (no committed regions or all reads failed)",
+		"winhash.info.dump_done":     "LSASS memory dumped to %s; analyze it again with -i",
+		"winhash.info.dump_progress": "dumping",
 		"winhash.err.live_platform":  "live mode is only supported on Windows",
 		"winhash.err.live_open":      "failed to open the LSASS process",
 		"winhash.err.live_lsass":     "lsass.exe process not found",
@@ -2223,6 +2236,7 @@ Examples:
 		"winhash.fs.crack.line2":     "%s:%s (NT %s)",
 		"winhash.info.cracked":       "[✓] cracking done: %d/%d cracked | wordlist %s | checked %s | avg %s/s | elapsed %s",
 		"winhash.info.crack_none":    "[*] cracking done: no match (%d targets) | wordlist %s | checked %s | avg %s/s | elapsed %s",
+		"winhash.info.sam_no_crack":  "[*] the sam subcommand only extracts account hashes, no dictionary cracking (-w applies to lsa only; ignored here)",
 		"winhash.gpu.enabled":        "[✓] GPU acceleration enabled: %s (%d MB)",
 		"winhash.gpu.warmup":         "[*] Waking up the GPU and boosting its clocks (about %s)...",
 		"winhash.gpu.needs_root":     "[!] enabling the GPU requires root (administrator on Windows), falling back to CPU cracking; re-run with sudo or as Administrator",

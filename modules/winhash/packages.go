@@ -465,7 +465,7 @@ func parseTSPkg(r *lsassReader, keys *lsaKeys, build uint32) ([]TSPkgCred, error
 	r.readUint() // BalancedRoot.LeftChild
 	right, _ := r.readUint()
 	var nodes []uint64
-	walkAVL(r, right, &nodes)
+	walkAVL(r, right, &nodes, maxAVLDepth)
 	var creds []TSPkgCred
 	for _, ptr := range nodes {
 		r.move(ptr)
@@ -928,7 +928,7 @@ func parseKerberos(r *lsassReader, keys *lsaKeys, build uint32) ([]KerberosCred,
 	r.readUint() // LeftChild
 	right, _ = r.readUint()
 	var nodes []uint64
-	walkAVL(r, right, &nodes)
+	walkAVL(r, right, &nodes, maxAVLDepth)
 
 	var creds []KerberosCred
 	for _, ptr := range nodes {
@@ -936,6 +936,14 @@ func parseKerberos(r *lsassReader, keys *lsaKeys, build uint32) ([]KerberosCred,
 		// KIWI_KERBEROS_LOGON_SESSION_10_1607（1607..2022）或其前版本。
 		ls := parseKerberosSession(r, build)
 		if ls == nil {
+			continue
+		}
+		// 过滤无效节点：LUID 为 0 或超出合理范围（>2^32）的节点是
+		// AVL 树遍历到的垃圾指针。真实 Windows LUID 是 32 位值
+		// （AuthID 的 high 32 位通常为 0，如 996/997/1acbd 等）。
+		// 注意：真实会话（如 LOCAL SERVICE）可能字段全空，不能按
+		// 字段空过滤，否则会误删合法会话。
+		if ls.LUID == 0 || ls.LUID > 0xFFFFFFFF {
 			continue
 		}
 		cred := KerberosCred{LUID: ls.LUID}
